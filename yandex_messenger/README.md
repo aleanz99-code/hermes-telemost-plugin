@@ -21,7 +21,7 @@
   (сервер держит ответ до 25 с); `YANDEX_MESSENGER_LONG_POLL=false` возвращает
   обычный опрос с паузой `POLL_INTERVAL`.
 - **Исходящие:** `POST /messages/sendText`, `/messages/sendImage`,
-  `/messages/sendFile`; длинный текст режется на 4000 символов.
+  `/messages/sendFile`; длинный текст режется на 5900 символов.
 - **Авторизация:** штатные `YANDEX_MESSENGER_ALLOWED_USERS` (UUID или логин
   через запятую) и `YANDEX_MESSENGER_ALLOW_ALL_USERS`.
 - **Cron:** `deliver=yandex_messenger` работает и в отдельном процессе
@@ -57,7 +57,7 @@
 | Редактирование — это `sendText` с `message_id` | `edit_message()`; `delete_message()` шлёт `/messages/delete/` |
 | Кнопки: `suggest_buttons`, элемент — `{title, directives}` | `send_buttons()`; нажатие `server_action` приходит полем `bot_request` и разводится на approval/clarify |
 | У `sendImage` / `sendFile` нет подписи | подпись уходит отдельным текстовым сообщением |
-| Лимит текста 6000 символов | режем на 4000, чтобы не упираться в край |
+| Лимит текста 6000 символов | режем на 5900, чтобы не упираться в край |
 | Доставка webhook — at-least-once | дедупликация по `chat_id:message_id` (TTL 1 ч) |
 | Ядро пускает произвольный `metadata` события **только от WhatsApp** (`gateway/session_envelope.py::_native_metadata`); для остальных платформ событие отбрасывается с `Native admission refused: invalid_params (metadata)` | адаптер ставит `metadata=None`; данные портала и так лежат в `raw_message` и `source` — читать их из `event.metadata` нельзя ни в адаптере, ни в хуках |
 

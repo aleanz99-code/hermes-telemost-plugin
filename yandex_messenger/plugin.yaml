@@ -1,7 +1,7 @@
 name: yandex_messenger
 label: Telemost (ex-Yandex Messenger)
 kind: platform
-version: 0.4.3
+version: 0.4.4
 description: >
   Telemost (ex-Yandex Messenger, Яндекс 360 для бизнеса) bot adapter for Hermes Agent.
   Long-polling getUpdates in, REST sendText/sendImage/sendFile out.

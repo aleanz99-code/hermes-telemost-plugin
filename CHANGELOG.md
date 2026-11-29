@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.4 — 2026-11-29
+
+- README rewritten to match the new repository description: platform named first (Telemost, ex-Yandex
+  Messenger), features listed as long polling / media / buttons / reactions.
+- Documented everything shipped since 0.2.0 that the README still missed: reactions and the hook,
+  message flags, albums with their limits, forwarded attachments.
+- Env block in the README is complete (long polling, voice, palette, reactions, update dump).
+- Fixed stale numbers: text is split at 5900 (was 4000), 63 tests (was 23).
+
 ## 0.4.3 — 2026-11-29
 
 - **Platform renamed**: on 2026-09-21 Yandex merged Messenger into Telemost — chats, threads,

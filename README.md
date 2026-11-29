@@ -1,8 +1,7 @@
 # hermes-yandex-messenger
 
-**Platform plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** — chats of
-**Telemost** (formerly Yandex Messenger, Yandex 360 for Business); the bot adapter only, no core
-changes.
+Telemost (ex-Yandex Messenger) chats inside [Hermes Agent](https://github.com/NousResearch/hermes-agent)
+— long polling, media, buttons, reactions. Platform plugin only; the core is not patched.
 
 > Yandex merged Messenger into Telemost on 2026-09-21: chats, threads, groups and calls now live in
 > Telemost, and the separate Messenger apps no longer receive updates. The Bot API moved to the
@@ -29,7 +28,7 @@ Hermes has no built-in Telemost (ex-Yandex Messenger) adapter, and the Bot API d
 - **Webhook and polling are mutually exclusive** — if the bot has `webhook_url` set, `getUpdates` returns nothing.
 - Exactly one recipient per send: `chat_id` | `user_id` | `login`. An email in the update is a `login`, not a chat id.
 - `sendImage` / `sendFile` carry **no caption** — the caption goes as a separate text message.
-- Text limit is 6000 chars; messages are split at 4000 to leave room for engine prefixes.
+- Text limit is 6000 chars; messages are split at 5900 to leave room for engine prefixes.
 - Core accepts a custom event `metadata` **only from WhatsApp** (`gateway/session_envelope.py::_native_metadata`); anything else is dropped with `Native admission refused: invalid_params (metadata)`. The adapter therefore sets `metadata=None` — see [CHANGELOG](CHANGELOG.md) 0.1.1.
 - Inbound media needs `POST /messages/getFile/` with a **JSON** body — form-encoded returns `415 invalid_request`. Images arrive as galleries of one photo in several sizes; the original is the variant without `?size=` in its `file_id`.
 
@@ -41,9 +40,22 @@ Hermes has no built-in Telemost (ex-Yandex Messenger) adapter, and the Bot API d
 
 There is **no** native "/" command menu in the Bot API (no `setMyCommands`); a command palette can only be emulated with buttons.
 
+## Reactions, flags, albums
+
+`send_reaction(chat_id, message_id, name, remove=False)` sets and clears a reaction
+(`/messages/sendReaction/`, idempotent); inbound `reaction` events are routed to the core hook as
+`reaction:added` / `reaction:removed`. `get_reactions` is switched on at connect via
+`/self/update/` (`YANDEX_MESSENGER_REACTIONS=false` turns it off, including on the bot side).
+
+Message flags come from event `metadata`: `important`, `disable_notification`,
+`disable_web_page_preview`, `thread_id`, `reply_quote` (a quote needs a reply target).
+
+`send_multiple_images()` bundles images into one `sendGallery` call — up to 10 per request, 25 MiB
+each; a partial failure is reported in `raw_response["partial_failures"]`.
+
 ## Inbound media
 
-Images and documents are downloaded and cached, then handed to the agent as files: `message_type` is `PHOTO` or `DOCUMENT`, paths land in `media_urls`, and the text carries a `[image 'photo.jpeg' saved at: …]` note. Limit — 25 MiB per attachment; above that the file is not fetched and the message keeps a note. Failed downloads also leave a note, never drop the message. Stickers are text-only (`[стикер]`) — the API exposes no body for them.
+Images and documents are downloaded and cached, then handed to the agent as files: `message_type` is `PHOTO` or `DOCUMENT`, paths land in `media_urls`, and the text carries a `[image 'photo.jpeg' saved at: …]` note. Limit — 25 MiB per attachment; above that the file is not fetched and the message keeps a note. Failed downloads also leave a note, never drop the message. Forwarded messages are unpacked: their `images` / `file` go through the same path and the note says "пересланное вложение". Stickers are text-only (`[стикер]`) — the API exposes no body for them.
 
 ## Install
 
@@ -73,7 +85,14 @@ YANDEX_MESSENGER_ALLOWED_USERS=<uuid>,<login>     # who may talk to the agent
 YANDEX_MESSENGER_HOME_CHANNEL=0/0/<uuid>          # cron delivery target
 # optional
 YANDEX_MESSENGER_API_URL=https://botapi.messenger.yandex.net/bot/v1
-YANDEX_MESSENGER_POLL_INTERVAL=2
+YANDEX_MESSENGER_LONG_POLL=true                   # long polling, server holds up to timeout
+YANDEX_MESSENGER_LONG_POLL_TIMEOUT=25
+YANDEX_MESSENGER_POLL_INTERVAL=2                  # only when LONG_POLL=false
+YANDEX_MESSENGER_AUDIO_AS_VOICE=true              # audio/* -> VOICE, enables STT
+YANDEX_MESSENGER_COMMAND_PALETTE=true             # bare /commands -> pinned keyboard
+YANDEX_MESSENGER_PALETTE_PIN=true
+YANDEX_MESSENGER_REACTIONS=true                   # set/read reactions, enables get_reactions
+YANDEX_MESSENGER_DUMP_UPDATES=                    # debug: JSONL of raw updates
 YANDEX_MESSENGER_ALLOW_ALL_USERS=true             # debug only, disables the allowlist
 ```
 
@@ -100,7 +119,7 @@ Tests (offline, no network):
 cd ~/.hermes/hermes-agent
 PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
   ~/.hermes/plugins/yandex_messenger/tests -q -o addopts=
-# 23 passed
+# 63 passed
 ```
 
 Note: if the ambient `.env` carries `BOT_SLUG` / `AUTH_URL`, the adapter talks to the real portal during tests — blank `adapter.bot_slug` in the test factory.
