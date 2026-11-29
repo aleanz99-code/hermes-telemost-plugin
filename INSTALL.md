@@ -1,0 +1,116 @@
+# Yandex Messenger — установка в другой инстанс Hermes
+
+Плагин платформы: Hermes общается с Яндекс Мессенджером (Яндекс 360 для бизнеса)
+через Bot API. Ядро Hermes не правится — всё лежит в одном каталоге плагина.
+
+## Состав архива
+
+- `yandex_messenger/` — плагин (adapter.py, `__init__.py`, `plugin.yaml`, README, тесты)
+- `install.sh` — копирование в `~/.hermes/plugins/`, запись токена, включение плагина
+- `INSTALL.md` — этот файл
+
+## Требования
+
+- Hermes Agent с plugin-API платформ (`gateway.platforms.base.BasePlatformAdapter`,
+  `gateway.platforms.helpers.MessageDeduplicator`). Проверено на текущем инстансе
+  Python 3.11.
+- `httpx` — уже в зависимостях Hermes, ставить ничего не нужно.
+- Бот в Яндекс 360 для бизнеса: Мессенджер → **Боты** → создать → получить
+  OAuth-токен. Бота добавить в чаты, где он должен отвечать.
+- Никакой auth-service и внешнего портала не требуется: без
+  `YANDEX_MESSENGER_AUTH_URL` доступ считается по allowlist из env.
+
+## Установка
+
+```bash
+unzip yandex_messenger_plugin.zip
+cd yandex_messenger_plugin
+./install.sh --token '<OAuth-токен бота>'
+```
+
+Или вручную:
+
+```bash
+cp -R yandex_messenger ~/.hermes/plugins/
+hermes plugins enable yandex_messenger
+hermes gateway restart
+```
+
+## Настройки (`~/.hermes/.env`)
+
+Обязательно:
+
+```
+YANDEX_MESSENGER_TOKEN=<токен бота>
+```
+
+Нужно для доступа и cron:
+
+```
+YANDEX_MESSENGER_ALLOWED_USERS=<uuid>,<login@домен>   # иначе пускать некого
+YANDEX_MESSENGER_HOME_CHANNEL=0/0/<uuid>              # чат для доставки cron-задач
+```
+
+Опционально:
+
+```
+YANDEX_MESSENGER_ALLOW_ALL_USERS=true        # отладка, отключает allowlist
+YANDEX_MESSENGER_API_URL=https://botapi.messenger.yandex.net/bot/v1
+YANDEX_MESSENGER_POLL_INTERVAL=2
+YANDEX_MESSENGER_AUTH_URL=                    # доступ через внешний портал
+YANDEX_MESSENGER_BOT_SLUG=                    # токен из реестра ботов
+YANDEX_MESSENGER_AUTH_SERVICE_TOKEN=
+```
+
+Три последние строки — только для внешнего портала (реестр ботов и auth-service).
+В чужом инстансе их не заполнять: адаптер пойдёт по env-токену и allowlist.
+
+Где взять UUID для allowlist: `curl -s -G -H "Authorization: OAuth $TOKEN"
+--data-urlencode "login=user@company.ru"
+https://botapi.messenger.yandex.net/bot/v1/users/getUserLink`.
+
+## Проверка
+
+```bash
+hermes plugins validate ~/.hermes/plugins/yandex_messenger
+hermes gateway status            # строка Yandex Messenger, state active
+# токен жив и webhook не мешает:
+curl -s -H "Authorization: OAuth $TOKEN" https://botapi.messenger.yandex.net/bot/v1/self/get
+```
+
+Тесты плагина (без сети, httpx подменён заглушкой):
+
+```bash
+cd ~/.hermes/hermes-agent
+PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
+    ~/.hermes/plugins/yandex_messenger/tests -q -o addopts=
+```
+
+Ожидаемо: 23 passed. В боевом `.env` этого инстанса быть не должно
+`BOT_SLUG`/`AUTH_URL` — иначе тесты пойдут в настоящий реестр (питфол из скилла).
+
+## Грабли, из-за которых код именно такой
+
+- `getUpdates` удаляет всё с `update_id < offset`. Offset хранится в
+  `~/.hermes/yandex_messenger_offset.json` профиля; при потере файла шлюз
+  молча пропустит накопленные сообщения.
+- Webhook и polling несовместимы: если у бота задан `webhook_url`, `getUpdates`
+  ничего не отдаёт — в логе будет предупреждение.
+- Long-poll нет, есть фиксированная пауза (`POLL_INTERVAL`, 2 с) и backoff.
+- Один адресат на отправку: `chat_id` | `user_id` | `login`.
+- Токен подхватывается только при старте шлюза — правка `.env` требует
+  `hermes gateway restart` (под systemd — `systemctl --user reload hermes-gateway`,
+  применяется в конце текущего хода).
+- Два живых инстанса с одним токеном воруют друг у друга `getUpdates`:
+  один бот — один шлюз.
+- **`metadata` события ядро принимает только от WhatsApp** (`gateway/session_envelope.py::_native_metadata`).
+  Адаптер ставит `metadata=None`; если вернуть туда свой словарь, на новых версиях Hermes
+  каждое сообщение отбрасывается с `Native admission refused: invalid_params (metadata)`
+  ещё до обработки — и в чат ничего не приходит.
+
+## История версий
+
+- **0.1.1** — убрана передача `metadata` в `MessageEvent` (ломала приём сообщений на ядре
+  с закрытым контрактом метаданных). Тест `test_portal_user_allows_authorized_and_marks_source`
+  проверяет `event.metadata is None`; авторизация — через `source.role_authorized`.
+- **0.1.0** — первая версия.

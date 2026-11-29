@@ -1,0 +1,105 @@
+# hermes-yandex-messenger
+
+Yandex Messenger (Yandex 360 for Business) **platform plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** — the bot adapter only, no core changes.
+
+Inbound by long-polling `getUpdates`; outbound via `sendText` / `sendImage` / `sendFile`. Dependencies: `httpx` (already shipped with Hermes). No SDK, no extra packages.
+
+```
+plugins/yandex_messenger/
+├── adapter.py        # ~790 lines: polling loop, auth gate, send/chunking/dedup
+├── plugin.yaml       # manifest: requires_env / optional_env
+├── __init__.py       # register()
+└── tests/            # 23 offline tests, httpx client stubbed
+```
+
+## Why this exists
+
+Hermes has no built-in Yandex Messenger adapter, and the Bot API differs from Telegram in ways that break naive ports:
+
+- `getUpdates` **deletes** every update below `offset` — the cursor has to live on disk, or a gateway restart silently eats queued messages.
+- There is **no long-poll**: no `timeout` parameter, so polling needs its own interval and backoff.
+- **Webhook and polling are mutually exclusive** — if the bot has `webhook_url` set, `getUpdates` returns nothing.
+- Exactly one recipient per send: `chat_id` | `user_id` | `login`. An email in the update is a `login`, not a chat id.
+- `sendImage` / `sendFile` carry **no caption** — the caption goes as a separate text message.
+- Text limit is 6000 chars; messages are split at 4000 to leave room for engine prefixes.
+- Core accepts a custom event `metadata` **only from WhatsApp** (`gateway/session_envelope.py::_native_metadata`); anything else is dropped with `Native admission refused: invalid_params (metadata)`. The adapter therefore sets `metadata=None` — see [CHANGELOG](CHANGELOG.md) 0.1.1.
+
+## Install
+
+```bash
+unzip yandex_messenger_plugin.zip
+cd yandex_messenger_plugin
+./install.sh --token '<bot OAuth token>'
+```
+
+or manually:
+
+```bash
+cp -R yandex_messenger ~/.hermes/plugins/
+hermes plugins enable yandex_messenger
+hermes gateway restart
+```
+
+Requirements: Hermes Agent with the platform plugin API (`gateway.platforms.base.BasePlatformAdapter`, `gateway.platforms.helpers.MessageDeduplicator`), Python 3.11+. Last verified against Hermes v0.22.6.
+
+## Configure
+
+`~/.hermes/.env`:
+
+```ini
+YANDEX_MESSENGER_TOKEN=<bot OAuth token>          # required
+YANDEX_MESSENGER_ALLOWED_USERS=<uuid>,<login>     # who may talk to the agent
+YANDEX_MESSENGER_HOME_CHANNEL=0/0/<uuid>          # cron delivery target
+# optional
+YANDEX_MESSENGER_API_URL=https://botapi.messenger.yandex.net/bot/v1
+YANDEX_MESSENGER_POLL_INTERVAL=2
+YANDEX_MESSENGER_ALLOW_ALL_USERS=true             # debug only, disables the allowlist
+```
+
+Need a GUID for the allowlist:
+
+```bash
+curl -s -G -H "Authorization: OAuth $TOKEN" --data-urlencode "login=user@company.ru" \
+  https://botapi.messenger.yandex.net/bot/v1/users/getUserLink
+```
+
+Optional portal integration (not needed for a standalone install): `YANDEX_MESSENGER_AUTH_URL`, `YANDEX_MESSENGER_BOT_SLUG`, `YANDEX_MESSENGER_AUTH_SERVICE_TOKEN` — lets an external auth service decide who is allowed and hand out the bot token. Leave empty and access falls back to the env allowlist.
+
+## Verify
+
+```bash
+hermes plugins validate ~/.hermes/plugins/yandex_messenger
+hermes gateway status          # expect a "Yandex Messenger" line, active
+curl -s -H "Authorization: OAuth $TOKEN" https://botapi.messenger.yandex.net/bot/v1/self/get
+```
+
+Tests (offline, no network):
+
+```bash
+cd ~/.hermes/hermes-agent
+PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
+  ~/.hermes/plugins/yandex_messenger/tests -q -o addopts=
+# 23 passed
+```
+
+Note: if the ambient `.env` carries `BOT_SLUG` / `AUTH_URL`, the adapter talks to the real portal during tests — blank `adapter.bot_slug` in the test factory.
+
+## Alternatives
+
+Yandex Messenger has Bot API clients, but nothing that plugs into an agent gateway. Surveyed 2026-11-29:
+
+| Project | Language | What it is | Relation to this repo |
+|---|---|---|---|
+| [arielen/yandex-messenger-bot](https://pypi.org/project/yandex-messenger-bot/) | Python | Async framework: all 14 endpoints, routers, FSM, DI, pydantic v2, polling + webhook | Closest Python analogue, but a bot framework of its own — not a Hermes platform |
+| [abugrin/yambot](https://pypi.org/project/yambot-client/) | Python | Lightweight async client (`yambot-client`, 0.2.1) | Transport-level client |
+| [IvanKostin98/yandex-bot-client](https://pypi.org/project/yandex-bot-client/) | Python | aiogram-style minimal client (0.1.1) | Transport-level client |
+| [rekurt/ymsdk](https://github.com/rekurt/ymsdk) | Go | Type-safe SDK, 28 methods, retry + `Retry-After`, idempotency keys | Go lane |
+| [RentCeisy/yandex-messenger-bot-sdk](https://github.com/RentCeisy/yandex-messenger-bot-sdk) | PHP | Composer SDK for `sendMessage` & friends | PHP lane |
+| [conarti/yandex-messenger-mcp](https://github.com/conarti/yandex-messenger-mcp) | TypeScript | MCP server exposing chats/history/threads as tools (cookie transport) | Different integration path: MCP tools, not a gateway platform |
+| Hermes plugin catalog | — | `alice-voice` (Yandex Alice input), dashboard probes | No Yandex Messenger adapter in the catalog |
+
+So: if you need **Hermes to answer in Yandex Messenger as a first-class platform** (sessions, tools, approvals, cron delivery), this repo is the only piece that does that today.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

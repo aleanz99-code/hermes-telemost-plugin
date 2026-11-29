@@ -1,0 +1,789 @@
+"""Yandex Messenger (Яндекс 360 для бизнеса) bot adapter for Hermes Agent.
+
+Транспорт: длинный опрос ``/messages/getUpdates`` внутрь, REST ``sendText`` /
+``sendImage`` / ``sendFile`` наружу. Внешних SDK не нужно — только httpx, он у
+Hermes уже есть.
+
+Что важно знать про этот API (проверено по документации
+https://yandex.ru/dev/messenger/doc/ru/api-requests/update-polling):
+
+* ``getUpdates`` не «длинный» опрос в смысле Telegram — параметра ``timeout``
+  нет, запрос возвращается сразу. Поэтому опрос идёт с паузой
+  ``YANDEX_MESSENGER_POLL_INTERVAL`` (по умолчанию 2 с).
+* ``getUpdates`` УДАЛЯЕТ все обновления с ``update_id < offset``. Если держать
+  offset только в памяти, рестарт шлюза теряет накопившиеся сообщения молча.
+  Поэтому offset лежит в файле состояния профиля.
+* Webhook и polling взаимоисключающи: если у бота задан ``webhook_url``,
+  ``getUpdates`` перестаёт отдавать обновления. Здесь только polling.
+* Ровно один из ``chat_id`` / ``user_id`` / ``login`` в запросе на отправку.
+  В ``send`` поддерживаются ``chat_id`` как есть, ``user_id:<uuid>`` и
+  голый ``login@домен``.
+* Лимит текста — 6000 символов; режем на 4000, чтобы не упираться в край и
+  оставить место под префиксы движка.
+
+Конфигурация (``config.yaml`` → ``gateway.platforms.yandex_messenger.extra``
+либо переменные окружения, env выигрывает): ``token``/``YANDEX_MESSENGER_TOKEN``,
+``api_url``/``YANDEX_MESSENGER_API_URL``, ``poll_interval``/
+``YANDEX_MESSENGER_POLL_INTERVAL``, ``YANDEX_MESSENGER_HOME_CHANNEL``,
+``YANDEX_MESSENGER_ALLOWED_USERS``, ``YANDEX_MESSENGER_ALLOW_ALL_USERS``.
+Конфиг может приходить из реестра ботов портала: если задан ``bot_slug``, адаптер
+на старте забирает токен и настройки из ``GET {auth_url}/bots/{slug}/runtime``
+(и перепроверяет раз в 10 минут), а раз в 2 минуты отмечается heartbeat'ом —
+в портале видно, какой профиль на каком хосте держит этого бота. Токен из
+регистра перекрывает ``YANDEX_MESSENGER_TOKEN``; при недоступности портала
+остаётся env-токен, чтобы бот не падал вместе с auth-service.
+
+Если задан ``auth_url``/``YANDEX_MESSENGER_AUTH_URL`` и сервисный токен — доступ
+решает внешний портал: guid из обновления ищется в auth-service
+(``GET /users/by-messenger/{guid}``), активная учётка пускает, остальных бот
+отклоняет. Это и есть «раздача доступов через портал»: привязал guid в карточке
+пользователя — человек сразу может писать боту.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import mimetypes
+import os
+import socket
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+try:  # httpx is a hard Hermes dependency; the guard keeps plugin import cheap
+    import httpx
+except ImportError:  # pragma: no cover - only on a broken install
+    httpx = None  # type: ignore[assignment]
+
+from hermes_constants import get_hermes_home
+from gateway.config import Platform, PlatformConfig
+from gateway.platforms._shared import (
+    extra_or_secret as _extra_or_secret,
+    get_scoped_secret as _get_scoped_secret,
+    seed_extra_from_env as _seed_extra_from_env,
+)
+from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.helpers import MessageDeduplicator
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_API_URL = "https://botapi.messenger.yandex.net/bot/v1"
+DEFAULT_POLL_INTERVAL = 2.0
+DEFAULT_LIMIT = 100
+#: API принимает до 6000 символов; 4000 оставляет запас на префиксы и хвосты.
+MAX_TEXT_LENGTH = 4000
+#: Пауза перед повтором после ошибки сети/5xx (секунды, с удвоением).
+RETRY_BACKOFF = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
+HTTP_TIMEOUT = 30.0
+STATE_FILE = "yandex_messenger_offset.json"
+
+#: Тип чата Yandex → тип чата Hermes.
+_CHAT_TYPES = {"private": "dm", "group": "group", "channel": "channel"}
+
+
+def _truthy(value: Any) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _split_text(text: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
+    """Режем длинный ответ по границам строк, не разрывая слово без нужды."""
+    text = text or ""
+    if len(text) <= limit:
+        return [text] if text else []
+    chunks: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 2:  # нет удобной границы — режем по пробелу
+            cut = rest.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip("\n")
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+def _send_target(chat_id: str) -> dict[str, str]:
+    """Ровно один адресат: ``user_id:<uuid>`` / ``login:<строка>`` / иначе chat_id."""
+    value = (chat_id or "").strip()
+    if value.lower().startswith("user_id:"):
+        return {"user_id": value.split(":", 1)[1]}
+    if value.lower().startswith("login:"):
+        return {"login": value.split(":", 1)[1]}
+    if "@" in value and "/" not in value:
+        return {"login": value}
+    return {"chat_id": value}
+
+
+def _update_text(update: dict) -> str:
+    """Текст сообщения + пометки о том, что вложение пришло, но не разобрано.
+
+    Молча терять картинку/файл нельзя: агент должен знать, что её прислали, иначе
+    он уверенно отвечает «ничего не вижу» даже когда вопрос был про скриншот.
+    """
+    parts: list[str] = []
+    text = (update.get("text") or "").strip()
+    if text:
+        parts.append(text)
+    if update.get("images"):
+        parts.append("[вложение: изображение — скачивание не поддерживается]")
+    file_info = update.get("file") or {}
+    if file_info:
+        name = file_info.get("name") or "файл"
+        parts.append(f"[вложение: {name} — скачивание не поддерживается]")
+    if update.get("sticker"):
+        parts.append("[стикер]")
+    if update.get("forwarded_messages"):
+        quoted = []
+        for item in update["forwarded_messages"][:3]:
+            author = (item.get("from") or {}).get("display_name") or "?"
+            quoted.append(f"{author}: {(item.get('text') or '').strip()}")
+        if quoted:
+            parts.append("[пересланные сообщения]\n" + "\n".join(quoted))
+    return "\n".join(part for part in parts if part).strip()
+
+
+class YandexMessengerAdapter(BasePlatformAdapter):
+    """Адаптер Яндекс Мессенджера: polling внутрь, REST наружу."""
+
+    def __init__(self, config: PlatformConfig, **kwargs: Any) -> None:
+        super().__init__(config=config, platform=Platform("yandex_messenger"))
+        extra = getattr(config, "extra", None) or {}
+        self.token = str(_extra_or_secret(extra, "token", "YANDEX_MESSENGER_TOKEN") or "").strip()
+        self.api_url = str(
+            _extra_or_secret(extra, "api_url", "YANDEX_MESSENGER_API_URL") or DEFAULT_API_URL
+        ).rstrip("/")
+        raw_interval = _extra_or_secret(
+            extra, "poll_interval", "YANDEX_MESSENGER_POLL_INTERVAL"
+        )
+        try:
+            self.poll_interval = max(0.5, float(raw_interval)) if raw_interval else DEFAULT_POLL_INTERVAL
+        except (TypeError, ValueError):
+            self.poll_interval = DEFAULT_POLL_INTERVAL
+
+        # Внешний портал: кто из Мессенджера имеет доступ к агенту.
+        self.auth_url = str(
+            _extra_or_secret(extra, "auth_url", "YANDEX_MESSENGER_AUTH_URL") or ""
+        ).rstrip("/")
+        self.auth_service_token = str(
+            _extra_or_secret(extra, "auth_service_token", "YANDEX_MESSENGER_AUTH_SERVICE_TOKEN") or ""
+        ).strip()
+        allow_raw = str(_extra_or_secret(extra, "allowed_users", "YANDEX_MESSENGER_ALLOWED_USERS") or "")
+        # Аварийный список: если auth-service лежит, эти люди всё равно должны
+        # достучаться до агента. Штатно доступ решает портал (guid в карточке).
+        self.env_allow = {part.strip().lower() for part in allow_raw.split(",") if part.strip()}
+        # Реестр ботов в портале: slug бота в реестре + источник конфига.
+        self.bot_slug = str(
+            _extra_or_secret(extra, "bot_slug", "YANDEX_MESSENGER_BOT_SLUG") or ""
+        ).strip()
+        self._runtime_refreshed_at = 0.0
+        self._runtime_task: Optional[asyncio.Task] = None
+
+        self._portal_cache: dict[str, tuple[float, Optional[dict]]] = {}
+        self._deny_sent: dict[str, float] = {}
+
+        self._client: Optional["httpx.AsyncClient"] = None
+        self._poll_task: Optional[asyncio.Task] = None
+        self._dedup = MessageDeduplicator(max_size=4000, ttl_seconds=3600)
+        #: offset живёт в файле профиля: getUpdates стирает всё, что ниже него.
+        self._state_path = get_hermes_home() / STATE_FILE
+        self._offset = self._load_offset()
+        self._chat_meta: dict[str, dict[str, str]] = {}
+        self.bot_login: Optional[str] = None
+        self.bot_id: Optional[str] = None
+
+    # ── состояние опроса ────────────────────────────────────────────────────
+
+    def _load_offset(self) -> int:
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            return max(0, int(data.get("offset") or 0))
+        except FileNotFoundError:
+            return 0
+        except Exception as exc:  # noqa: BLE001 — битый файл не должен блокировать старт
+            logger.warning("yandex_messenger: не удалось прочитать offset (%s), начинаем с 0", exc)
+            return 0
+
+    def _save_offset(self) -> None:
+        try:
+            path = self._state_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"offset": self._offset}), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("yandex_messenger: не удалось сохранить offset: %s", exc)
+
+    # ── HTTP ────────────────────────────────────────────────────────────────
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"OAuth {self.token}"}
+
+    async def _api_get(self, path: str, params: Optional[dict] = None) -> dict:
+        assert self._client is not None
+        resp = await self._client.get(
+            f"{self.api_url}{path}", params=params or {}, headers=self._headers()
+        )
+        return self._decode(resp, path)
+
+    async def _api_post(self, path: str, payload: Optional[dict] = None) -> dict:
+        assert self._client is not None
+        resp = await self._client.post(
+            f"{self.api_url}{path}", json=payload or {}, headers=self._headers()
+        )
+        return self._decode(resp, path)
+
+    async def _api_post_file(
+        self, path: str, data: dict[str, str], field: str, file_path: Path
+    ) -> dict:
+        assert self._client is not None
+        mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+        with open(file_path, "rb") as handle:
+            files = {field: (file_path.name, handle.read(), mime)}
+        resp = await self._client.post(
+            f"{self.api_url}{path}", data=data, files=files, headers=self._headers()
+        )
+        return self._decode(resp, path)
+
+    @staticmethod
+    def _decode(resp: "httpx.Response", path: str) -> dict:
+        try:
+            data = resp.json()
+        except Exception:  # noqa: BLE001 — не-JSON ответ значит проблемы на стороне API
+            data = {"ok": False, "description": (resp.text or "")[:300]}
+        if not data.get("ok", False):
+            description = data.get("description") or f"HTTP {resp.status_code}"
+            raise YandexApiError(f"{path}: {description}", status=resp.status_code)
+        return data
+
+    # ── жизненный цикл ──────────────────────────────────────────────────────
+
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        if httpx is None:
+            logger.error("yandex_messenger: httpx не установлен")
+            return False
+        # Клиент нужен уже для запроса runtime-конфига: создаём один раз.
+        self._client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+        if self.bot_slug:
+            try:
+                await self._load_runtime()
+            except Exception as exc:  # noqa: BLE001 — ниже упадём в env-токен или в отказ
+                logger.warning("yandex_messenger: реестр ботов недоступен (%s)", exc)
+        if not self.token:
+            logger.error(
+                "yandex_messenger: не задан токен: ни в реестре (%s), ни в "
+                "YANDEX_MESSENGER_TOKEN",
+                self.bot_slug or "slug не задан",
+            )
+            await self._close_client()
+            return False
+        try:
+            info = await self._api_get("/self/get")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("yandex_messenger: бот не отвечает (%s) — проверьте токен", exc)
+            await self._close_client()
+            return False
+
+        self.bot_login = info.get("login")
+        self.bot_id = info.get("id")
+        if info.get("webhook_url"):
+            logger.warning(
+                "yandex_messenger: у бота задан webhook_url=%s — getUpdates не будет "
+                "отдавать обновления, пока вебхук не сброшен",
+                info["webhook_url"],
+            )
+
+        # Один бот — один процесс: два шлюза с одним токеном съедят обновления друг друга.
+        if not self._acquire_platform_lock(
+            "yandex_messenger", self.bot_id or self.bot_login or "bot", "Yandex Messenger bot token"
+        ):
+            await self._close_client()
+            return False
+
+        self._mark_connected()
+        self._poll_task = asyncio.create_task(self._poll_loop(), name="yandex-messenger-poll")
+        if self.bot_slug:
+            self._runtime_task = asyncio.create_task(
+                self._heartbeat_loop(), name="yandex-messenger-heartbeat"
+            )
+        logger.info(
+            "yandex_messenger: подключён как @%s (offset=%s, опрос каждые %.1f с)",
+            self.bot_login, self._offset, self.poll_interval,
+        )
+        return True
+
+    async def disconnect(self) -> None:
+        hb, self._runtime_task = self._runtime_task, None
+        if hb is not None:
+            hb.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await hb
+        task, self._poll_task = self._poll_task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        await self._close_client()
+        self._mark_disconnected()
+        logger.info("yandex_messenger: отключён")
+
+    async def _close_client(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ── приём обновлений ────────────────────────────────────────────────────
+
+    async def _poll_loop(self) -> None:
+        backoff_index = 0
+        while True:
+            try:
+                updates = await self._fetch_updates()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — сеть/5xx: ждём и пробуем снова
+                delay = RETRY_BACKOFF[min(backoff_index, len(RETRY_BACKOFF) - 1)]
+                backoff_index += 1
+                logger.warning("yandex_messenger: опрос не удался (%s), повтор через %.0f с", exc, delay)
+                await asyncio.sleep(delay)
+                continue
+
+            backoff_index = 0
+            if not updates:
+                await asyncio.sleep(self.poll_interval)
+                continue
+
+            for update in updates:
+                try:
+                    await self._handle_update(update)
+                except Exception:  # noqa: BLE001 — одно битое обновление не роняет цикл
+                    logger.exception("yandex_messenger: обновление не обработано")
+                finally:
+                    self._advance(update)
+
+    async def _fetch_updates(self) -> list[dict]:
+        data = await self._api_get(
+            "/messages/getUpdates", {"limit": DEFAULT_LIMIT, "offset": self._offset}
+        )
+        updates = data.get("updates") or []
+        return [u for u in updates if isinstance(u, dict)]
+
+    def _advance(self, update: dict) -> None:
+        """Сдвинуть offset и сохранить: getUpdates стирает всё, что ниже него."""
+        try:
+            update_id = int(update.get("update_id"))
+        except (TypeError, ValueError):
+            return
+        if update_id >= self._offset:
+            self._offset = update_id + 1
+            self._save_offset()
+
+    # ── конфиг из реестра ботов портала ─────────────────────────────────────
+
+    def _instance_slug(self) -> str:
+        """Имя инстанса для портала: профиль Hermes + хост, стабильно между стартами."""
+        profile = (os.environ.get("HERMES_PROFILE") or "default").strip() or "default"
+        return f"{profile}@{socket.gethostname()}"
+
+    async def _load_runtime(self) -> bool:
+        """Забрать токен и настройки бота из реестра. False — остаёмся на env."""
+        if not (self.bot_slug and self.auth_url):
+            return False
+        headers = {"X-Service-Token": self.auth_service_token} if self.auth_service_token else {}
+        assert self._client is not None
+        resp = await self._client.get(
+            f"{self.auth_url}/bots/{self.bot_slug}/runtime", headers=headers
+        )
+        if resp.status_code != 200:
+            logger.warning(
+                "yandex_messenger: реестр ботов не отдал конфиг для %s (HTTP %s)",
+                self.bot_slug, resp.status_code,
+            )
+            return False
+        data = resp.json() or {}
+        token = str(data.get("token") or "").strip()
+        if not token:
+            logger.warning("yandex_messenger: в реестре у %s пустой токен", self.bot_slug)
+            return False
+        if token != self.token:
+            logger.info("yandex_messenger: токен для %s подтянут из реестра", self.bot_slug)
+        self.token = token
+        settings = data.get("settings") or {}
+        interval = settings.get("poll_interval") if isinstance(settings, dict) else None
+        try:
+            if interval:
+                self.poll_interval = max(0.5, float(interval))
+        except (TypeError, ValueError):
+            pass
+        self._runtime_refreshed_at = asyncio.get_running_loop().time()
+        return True
+
+    async def _heartbeat_loop(self) -> None:
+        """Отмечаться в портале: кто крутит бота. Тихо живёт рядом с опросом."""
+        while True:
+            try:
+                if self.bot_slug and self.auth_url:
+                    headers = {"X-Service-Token": self.auth_service_token} if self.auth_service_token else {}
+                    payload = {
+                        "instance": self._instance_slug(),
+                        "host": socket.gethostname(),
+                        "profile": (os.environ.get("HERMES_PROFILE") or "default"),
+                        "version": getattr(self, "bot_login", None),
+                    }
+                    assert self._client is not None
+                    await self._client.post(
+                        f"{self.auth_url}/bots/{self.bot_slug}/heartbeat",
+                        json=payload, headers=headers,
+                    )
+                # Токен могли перевыпустить: раз в 10 минут перечитываем конфиг.
+                now = asyncio.get_running_loop().time()
+                if self.bot_slug and now - self._runtime_refreshed_at > 600.0:
+                    await self._load_runtime()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — портал не должен ронять бота
+                logger.debug("yandex_messenger: heartbeat не прошёл: %s", exc)
+            await asyncio.sleep(120.0)
+
+    async def _portal_user(self, guid: str) -> Optional[dict]:
+        """Кто это в внешнем портале по guid Мессенджера (None — не привязан).
+
+        Кэш 60 с: человек пишет серию сообщений, а ходить в auth-service на
+        каждое — лишний круг. Отзыв доступа укладывается в минуту.
+        """
+        if not self.auth_url:
+            return None
+        now = asyncio.get_running_loop().time()
+        cached = self._portal_cache.get(guid)
+        if cached is not None and now - cached[0] < 60.0:
+            return cached[1]
+
+        headers = {"X-Service-Token": self.auth_service_token} if self.auth_service_token else {}
+        assert self._client is not None
+        resp = await self._client.get(
+            f"{self.auth_url}/users/by-messenger/{guid}", headers=headers
+        )
+        if resp.status_code == 404:
+            user = None
+        elif resp.status_code == 200:
+            payload = resp.json()
+            user = payload if isinstance(payload, dict) else None
+        else:
+            # 401/403/5xx — не «нет доступа», а «не смогли проверить». Пробрасываем:
+            # fail-closed, но в лог с причиной, чтобы не молчать.
+            raise YandexApiError(
+                f"auth-service {resp.status_code}", status=resp.status_code
+            )
+        self._portal_cache[guid] = (now, user)
+        return user
+
+    async def _notify_denied(self, chat_id: str, text: str) -> None:
+        """Один отказ в час на чат: иначе бот спамит человеку, которого не пустил."""
+        now = asyncio.get_running_loop().time()
+        last = self._deny_sent.get(chat_id, 0.0)
+        if now - last < 3600.0:
+            return
+        self._deny_sent[chat_id] = now
+        try:
+            await self.send(chat_id, text)
+        except Exception:  # noqa: BLE001 — отказ не должен ронять цикл
+            logger.debug("yandex_messenger: не удалось отправить отказ", exc_info=True)
+
+    async def _handle_update(self, update: dict) -> None:
+        # Реакции и изменения состава чата приходят только при включённых
+        # флагах бота и агенту сейчас не нужны.
+        if update.get("reaction") or update.get("chat_members_update"):
+            return
+
+        sender = update.get("from") or {}
+        if sender.get("robot"):
+            return  # свои же сообщения бота и других роботов не отвечаем
+
+        text = _update_text(update)
+        if not text:
+            return
+
+        chat = update.get("chat") or {}
+        chat_id = str(chat.get("id") or "").strip()
+        if not chat_id:
+            return
+
+        message_id = update.get("message_id")
+        dedup_key = f"{chat_id}:{message_id}"
+        if self._dedup.is_duplicate(dedup_key):
+            return
+
+        chat_type = _CHAT_TYPES.get(str(chat.get("type") or ""), "group")
+        user_name = sender.get("display_name") or sender.get("login") or None
+        self._chat_meta[chat_id] = {"type": chat_type, "name": chat_id}
+
+        # Доступ через внешний портал (если настроен): одна учётка — одни права.
+        role_authorized = False
+        portal_user: Optional[dict] = None
+        if self.auth_url:
+            try:
+                portal_user = await self._portal_user(str(sender.get("id") or ""))
+            except Exception as exc:  # noqa: BLE001 — fail-closed, кроме аварийного списка
+                logger.warning("yandex_messenger: проверка доступа недоступна (%s)", exc)
+                sender_id = str(sender.get("id") or "").strip().lower()
+                if sender_id and sender_id in self.env_allow:
+                    # Портал недоступен, но это владелец из ALLOWED_USERS —
+                    # пускаем, иначе сбой auth-service отрезает от агента всех.
+                    logger.warning("yandex_messenger: доступ по аварийному списку для %s", sender_id)
+                    role_authorized = True
+                else:
+                    await self._notify_denied(
+                        chat_id, "Проверка доступа временно недоступна. Попробуйте позже."
+                    )
+                    return
+            if role_authorized:
+                pass
+            elif portal_user is None:
+                await self._notify_denied(
+                    chat_id,
+                    "Доступ к агенту не выдан: этой учётной записи Мессенджера нет в "
+                    "портале. Попросите администратора привязать её в карточке пользователя.",
+                )
+                return
+            elif not portal_user.get("is_active", True):
+                await self._notify_denied(chat_id, "Учётная запись в портале заблокирована.")
+                return
+            else:
+                role_authorized = True
+
+        # build_source() — публичный шов базового класса: он же штампует профиль
+        # под маршрутизацию, поэтому свой SessionSource собирать не нужно.
+        source = self.build_source(
+            chat_id=chat_id,
+            chat_name=chat_id if chat_type != "dm" else (user_name or chat_id),
+            chat_type=chat_type,
+            user_id=sender.get("id"),
+            user_name=user_name,
+            message_id=str(message_id) if message_id is not None else None,
+            is_bot=bool(sender.get("robot")),
+            role_authorized=role_authorized,
+        )
+        event = MessageEvent(
+            text=text,
+            message_type=MessageType.TEXT,
+            user_id=sender.get("id"),
+            user_name=user_name,
+            source=source,
+            raw_message=update,
+            message_id=str(message_id) if message_id is not None else None,
+            platform_update_id=int(update.get("update_id") or 0) or None,
+            # metadata не передаём: ядро (gateway/session_envelope.py::_native_metadata)
+            # пропускает произвольный metadata только от WhatsApp, для остальных платформ
+            # событие отбрасывается с «Native admission refused: invalid_params (metadata)».
+            # Сырые данные и так лежат в raw_message и source.
+            metadata=None,
+        )
+        await self.handle_message(event)
+
+    # ── отправка ────────────────────────────────────────────────────────────
+
+    async def send(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        chunks = _split_text(content)
+        if not chunks:
+            return SendResult(success=False, error="пустое сообщение")
+        if self._client is None:
+            return SendResult(success=False, error="Not connected", retryable=True)
+
+        sent_ids: list[str] = []
+        try:
+            for index, chunk in enumerate(chunks):
+                payload: dict[str, Any] = {
+                    **_send_target(chat_id),
+                    "text": chunk,
+                    # payload_id защищает от дубля, если запрос повторится после таймаута.
+                    "payload_id": uuid.uuid4().hex,
+                }
+                if reply_to and index == 0 and str(reply_to).isdigit():
+                    payload["reply_message_id"] = int(reply_to)
+                data = await self._api_post("/messages/sendText/", payload)
+                sent_ids.append(str(data.get("message_id")))
+        except YandexApiError as exc:
+            return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
+        except Exception as exc:  # noqa: BLE001
+            return SendResult(success=False, error=str(exc), retryable=True)
+
+        return SendResult(
+            success=True,
+            message_id=sent_ids[-1] if sent_ids else None,
+            continuation_message_ids=tuple(sent_ids[:-1]),
+        )
+
+    async def send_typing(self, chat_id: str, metadata=None) -> None:
+        """В Bot API Яндекс Мессенджера нет индикатора «печатает» — молчим."""
+        return None
+
+    async def send_image(
+        self,
+        chat_id: str,
+        image_url: str,
+        caption: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        return await self._send_attachment(chat_id, image_url, "image", "/messages/sendImage/", caption)
+
+    async def send_document(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        return await self._send_attachment(chat_id, file_path, "document", "/messages/sendFile/", caption)
+
+    async def _send_attachment(
+        self, chat_id: str, path: str, field: str, endpoint: str, caption: Optional[str]
+    ) -> SendResult:
+        if self._client is None:
+            return SendResult(success=False, error="Not connected", retryable=True)
+        local = Path(str(path))
+        if not local.is_file():
+            return SendResult(success=False, error=f"файл не найден: {path}")
+        try:
+            data = await self._api_post_file(endpoint, _send_target(chat_id), field, local)
+        except YandexApiError as exc:
+            return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
+        except Exception as exc:  # noqa: BLE001
+            return SendResult(success=False, error=str(exc), retryable=True)
+        if caption:
+            # У sendImage/sendFile нет подписи — отправляем отдельным сообщением.
+            await self.send(chat_id, caption)
+        return SendResult(success=True, message_id=str(data.get("message_id")))
+
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+        meta = self._chat_meta.get(chat_id) or {}
+        return {
+            "name": meta.get("name") or chat_id,
+            "type": meta.get("type") or "group",
+            "chat_id": chat_id,
+        }
+
+
+class YandexApiError(Exception):
+    """API ответил ``ok: false`` или статусом, отличным от 200."""
+
+    def __init__(self, message: str, *, status: int = 0) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+# ── регистрация плагина ─────────────────────────────────────────────────────
+
+
+def check_requirements() -> bool:
+    """Пассивная проверка: токен задан в окружении профиля."""
+    return bool(str(_get_scoped_secret("YANDEX_MESSENGER_TOKEN", "") or "").strip())
+
+
+def validate_config(config: Any) -> bool:
+    extra = getattr(config, "extra", None) or {}
+    return bool(str(_extra_or_secret(extra, "token", "YANDEX_MESSENGER_TOKEN") or "").strip())
+
+
+def is_connected(config: Any) -> bool:
+    return validate_config(config)
+
+
+def _env_enablement() -> Optional[dict]:
+    """Env-only сборка: токен в .env должен включить платформу без config.yaml."""
+    token = str(_get_scoped_secret("YANDEX_MESSENGER_TOKEN", "") or "").strip()
+    if not token:
+        return None
+    return {
+        "token": token,
+        **_seed_extra_from_env(
+            (
+                ("YANDEX_MESSENGER_API_URL", "api_url", None),
+                ("YANDEX_MESSENGER_POLL_INTERVAL", "poll_interval", float),
+            ),
+            home_env="YANDEX_MESSENGER_HOME_CHANNEL",
+        ),
+    }
+
+
+async def _standalone_send(
+    pconfig: Any,
+    chat_id: str,
+    message: str,
+    *,
+    thread_id: Optional[str] = None,
+    media_files: Optional[list] = None,
+    force_document: bool = False,
+) -> dict:
+    """Отправка из процесса без шлюза (cron): свой короткоживущий клиент."""
+    extra = getattr(pconfig, "extra", None) or {}
+    token = str(_extra_or_secret(extra, "token", "YANDEX_MESSENGER_TOKEN") or "").strip()
+    if not token:
+        return {"error": "YANDEX_MESSENGER_TOKEN не задан"}
+    api_url = str(_extra_or_secret(extra, "api_url", "YANDEX_MESSENGER_API_URL") or DEFAULT_API_URL).rstrip("/")
+
+    adapter = YandexMessengerAdapter.__new__(YandexMessengerAdapter)  # без Base.__init__
+    adapter.token = token
+    adapter.api_url = api_url
+    adapter._client = httpx.AsyncClient(timeout=HTTP_TIMEOUT) if httpx else None
+    if adapter._client is None:
+        return {"error": "httpx не установлен"}
+    try:
+        last_id = None
+        for chunk in _split_text(message):
+            data = await adapter._api_post("/messages/sendText/", {
+                **_send_target(chat_id), "text": chunk, "payload_id": uuid.uuid4().hex,
+            })
+            last_id = data.get("message_id")
+        return {"success": True, "message_id": str(last_id)}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+    finally:
+        await adapter._close_client()
+
+
+def register(ctx) -> None:
+    """Точка входа плагина Hermes."""
+    ctx.register_platform(
+        name="yandex_messenger",
+        label="Yandex Messenger",
+        dashboard_description="Общение через Яндекс Мессенджер (Яндекс 360) по Bot API.",
+        docs_url="https://yandex.ru/dev/messenger/doc/ru/",
+        adapter_factory=YandexMessengerAdapter,
+        check_fn=check_requirements,
+        validate_config=validate_config,
+        is_connected=is_connected,
+        required_env=["YANDEX_MESSENGER_TOKEN"],
+        install_hint="Нужен httpx (идёт с Hermes) и OAuth-токен бота из Яндекс 360",
+        env_enablement_fn=_env_enablement,
+        cron_deliver_env_var="YANDEX_MESSENGER_HOME_CHANNEL",
+        standalone_sender_fn=_standalone_send,
+        allowed_users_env="YANDEX_MESSENGER_ALLOWED_USERS",
+        allow_all_env="YANDEX_MESSENGER_ALLOW_ALL_USERS",
+        allowlist_suppresses_pairing=True,
+        max_message_length=MAX_TEXT_LENGTH,
+        emoji="🟡",
+        pii_safe=False,
+        allow_update_command=True,
+        platform_hint=(
+            "Вы общаетесь в Яндекс Мессенджере. Поддерживается обычный текст; "
+            "индикатора «печатает» нет, картинки и файлы приходят как пометка "
+            "о вложении. Отвечайте коротко и по делу."
+        ),
+    )

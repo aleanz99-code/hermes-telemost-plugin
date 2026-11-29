@@ -1,0 +1,35 @@
+name: yandex_messenger
+label: Yandex Messenger
+kind: platform
+version: 0.1.1
+description: >
+  Yandex Messenger (Яндекс 360 для бизнеса) bot adapter for Hermes Agent.
+  Long-polling getUpdates in, REST sendText/sendImage/sendFile out.
+  No external SDK — httpx only, which Hermes already ships.
+author: Alexander Zhitnich
+requires_env:
+  - name: YANDEX_MESSENGER_TOKEN
+    description: "OAuth-токен бота (Яндекс 360 → Мессенджер → Боты)"
+    prompt: "Yandex Messenger bot OAuth token"
+    password: true
+optional_env:
+  - name: YANDEX_MESSENGER_HOME_CHANNEL
+    description: "chat_id чата для доставки cron-задач (например 0/0/xxxxxxxx-...)"
+    prompt: "Home chat_id (или пусто)"
+    password: false
+  - name: YANDEX_MESSENGER_ALLOWED_USERS
+    description: "Список разрешённых пользователей: UUID или логин через запятую"
+    prompt: "Allowed users (UUID/login, запятая)"
+    password: false
+  - name: YANDEX_MESSENGER_ALLOW_ALL_USERS
+    description: "Разрешить всем (только для отладки; отключает allowlist)"
+    prompt: "Allow all users? (true/false)"
+    password: false
+  - name: YANDEX_MESSENGER_API_URL
+    description: "База Bot API (по умолчанию https://botapi.messenger.yandex.net/bot/v1)"
+    prompt: "Bot API base URL"
+    password: false
+  - name: YANDEX_MESSENGER_POLL_INTERVAL
+    description: "Пауза между опросами getUpdates, секунды (по умолчанию 2)"
+    prompt: "Poll interval, seconds"
+    password: false
