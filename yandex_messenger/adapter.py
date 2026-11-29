@@ -503,9 +503,14 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             self._runtime_task = asyncio.create_task(
                 self._heartbeat_loop(), name="yandex-messenger-heartbeat"
             )
+        mode = (
+            f"long polling, timeout {self.long_poll_timeout:.0f} с"
+            if self.long_poll
+            else f"опрос каждые {self.poll_interval:.1f} с"
+        )
         logger.info(
-            "yandex_messenger: подключён как @%s (offset=%s, опрос каждые %.1f с)",
-            self.bot_login, self._offset, self.poll_interval,
+            "yandex_messenger: подключён как @%s (offset=%s, %s)",
+            self.bot_login, self._offset, mode,
         )
         return True
 
