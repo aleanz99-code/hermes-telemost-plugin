@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.1 — 2026-11-29
+
+Review fixes for 0.4.0:
+
+- Reaction settings are applied only after the token is resolved and `self/get` succeeded — in
+  registry-managed installs (`bot_slug` without an env token) the old order sent an empty
+  `Authorization` header and 401'd on every connect.
+- `get_reactions` is now written in both directions, so `YANDEX_MESSENGER_REACTIONS=false`
+  actually turns the events off instead of leaving the bot-side flag on.
+- `send_reaction()` converts ids inside the try block — a non-numeric `message_id` returns `False`
+  instead of raising `ValueError`.
+- Inbound reactions from senders that fail the same access check as messages are dropped.
+- Albums: 10 images per `sendGallery` request, 25 MB per image, and a partial failure is reported
+  through `raw_response["partial_failures"]` instead of a bare success.
+- `thread_id` from metadata is validated (warning + skip instead of a failed send); a dropped
+  `reply_quote` is logged at debug.
+- 63 tests (was 55).
+
 ## 0.4.0 — 2026-11-29
 
 - **Reactions**: `send_reaction()` (set/remove, idempotent) and inbound `reaction` events routed to

@@ -83,7 +83,10 @@ class FakeClient:
         return self._next({"url": url, "params": params, "headers": headers or {}})
 
     async def post(self, url, json=None, data=None, files=None, headers=None):
-        return self._next({"url": url, "json": json, "data": data, "files": files})
+        return self._next({
+            "url": url, "json": json, "data": data, "files": files,
+            "headers": headers or {},
+        })
 
     async def aclose(self):
         return None
@@ -340,9 +343,9 @@ async def test_connect_without_token_fails_fast(tmp_path):
 async def test_connect_reads_self_info_and_warns_on_webhook(tmp_path, monkeypatch, caplog):
     adapter = make_adapter(tmp_path)
     fake = FakeClient([
-        {"ok": True},  # /self/update: включаем события реакций
         {"ok": True, "id": "bot-id", "login": "kiosk-bot",
          "webhook_url": "https://example.org/hook"},
+        {"ok": True},  # /self/update: настройка реакций
     ])
     # connect() создаёт собственный httpx-клиент — подменяем фабрику, а не поле.
     monkeypatch.setattr(ym, "httpx", SimpleNamespace(AsyncClient=lambda **kw: fake))
@@ -1185,3 +1188,130 @@ async def test_gallery_sends_all_images_in_one_call(tmp_path):
     call = adapter._client.calls[0]
     assert call["url"].endswith("/messages/sendGallery/")
     assert len(call["files"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_connect_sets_reactions_after_token(tmp_path, monkeypatch):
+    """Настройка реакций идёт после self/get, уже с токеном (иначе 401 на реестре)."""
+    adapter = make_adapter(tmp_path)
+    fake = FakeClient([
+        {"ok": True, "id": "bot-id", "login": "kiosk-bot"},
+        {"ok": True},
+    ])
+    monkeypatch.setattr(ym, "httpx", SimpleNamespace(AsyncClient=lambda **kw: fake))
+    adapter._mark_connected = lambda *a, **kw: None
+    monkeypatch.setattr(adapter, "_poll_loop", lambda: None)
+
+    async def no_poll():
+        return None
+
+    monkeypatch.setattr(adapter, "_poll_loop", no_poll)
+    monkeypatch.setattr(adapter, "_acquire_platform_lock", lambda *a, **kw: True)
+
+    assert await adapter.connect() is True
+    urls = [call["url"].split("/bot/v1")[-1] for call in fake.calls]
+    assert urls[0].startswith("/self/get"), urls
+    assert urls[1].startswith("/self/update"), urls
+    assert fake.calls[1]["json"] == {"settings": {"get_reactions": True}}
+    assert fake.calls[1]["headers"]["Authorization"].endswith(adapter.token)
+    await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_connect_turns_reactions_off_when_disabled(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path, extra={"reactions": "false"})
+    fake = FakeClient([{"ok": True, "id": "bot-id", "login": "kiosk-bot"}, {"ok": True}])
+    monkeypatch.setattr(ym, "httpx", SimpleNamespace(AsyncClient=lambda **kw: fake))
+    adapter._mark_connected = lambda *a, **kw: None
+
+    async def no_poll():
+        return None
+
+    monkeypatch.setattr(adapter, "_poll_loop", no_poll)
+    monkeypatch.setattr(adapter, "_acquire_platform_lock", lambda *a, **kw: True)
+
+    assert await adapter.connect() is True
+    assert fake.calls[1]["json"] == {"settings": {"get_reactions": False}}
+    await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_send_reaction_bad_message_id_returns_false(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    assert await adapter.send_reaction("chat-1", "не-число", "like") is False
+
+
+@pytest.mark.asyncio
+async def test_reaction_from_stranger_is_ignored(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter.env_allow = set()
+    adapter.auth_url = ""
+    adapter._is_sender_authorized = lambda *a, **kw: False
+    seen = []
+
+    async def handler(ctx):
+        seen.append(ctx)
+
+    adapter.set_reaction_handler(handler)
+    await adapter._handle_update({
+        "update_id": 81,
+        "chat": {"id": "chat-1", "type": "group"},
+        "from": {"id": "чужой-1", "display_name": "Кто-то"},
+        "reaction": {"message_id": 1, "action": "add",
+                     "reaction": {"type": "default_reaction", "name": "like"}},
+    })
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_gallery_partial_failure_is_reported(tmp_path):
+    adapter = make_adapter(tmp_path)
+    good = tmp_path / "ok.png"
+    good.write_bytes(b"\x89PNG-ok")
+    adapter._client = FakeClient([{"ok": True, "message_id": 1}])
+
+    result = await adapter.send_multiple_images(
+        "chat-1", [(str(good), "ok"), (str(tmp_path / "нет.png"), "broken")]
+    )
+    assert result.success is True
+    assert result.error and "файл не найден" in result.error
+    assert result.raw_response["partial_failures"]
+    assert len(adapter._client.calls[0]["files"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_gallery_batches_over_limit(tmp_path):
+    adapter = make_adapter(tmp_path)
+    images = []
+    for index in range(11):
+        path = tmp_path / f"{index}.png"
+        path.write_bytes(b"\x89PNG" + bytes([index]))
+        images.append((str(path), str(index)))
+    adapter._client = FakeClient([{"ok": True, "message_id": 10}, {"ok": True, "message_id": 11}])
+
+    result = await adapter.send_multiple_images("chat-1", images)
+    assert result.success is True
+    assert result.message_id == "11"
+    assert result.continuation_message_ids == ("10", "11")
+    assert [len(call["files"]) for call in adapter._client.calls] == [10, 1]
+
+
+@pytest.mark.asyncio
+async def test_gallery_rejects_oversized_image(tmp_path):
+    adapter = make_adapter(tmp_path)
+    big = tmp_path / "big.png"
+    big.write_bytes(b"\x89PNG" + b"0" * (ym.MAX_ATTACHMENT_BYTES + 1))
+    adapter._client = FakeClient()
+
+    result = await adapter.send_multiple_images("chat-1", [(str(big), "big")])
+    assert result.success is False
+    assert "слишком большая" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_bad_thread_id_is_skipped(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    await adapter.send("chat-1", "текст", metadata={"thread_id": "мусор"})
+    assert "thread_id" not in adapter._client.calls[0]["json"]

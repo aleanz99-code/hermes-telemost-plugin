@@ -59,6 +59,10 @@ COMMAND_PALETTE: tuple[tuple[str, str], ...] = (
 )
 #: Крупнее этого вложение не качаем: сообщение всё равно доедет текстом с пометкой.
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+#: Сколько картинок кладём в один sendGallery. Документация потолок не называет,
+#: 10 — заведомо безопасно; остальное уходит следующими альбомами.
+MAX_GALLERY_IMAGES = 10
 #: Сколько вложений качаем одновременно (галереи, альбомы).
 MAX_PARALLEL_DOWNLOADS = 3
 
@@ -470,12 +474,6 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         self._client = httpx.AsyncClient(
             timeout=max(HTTP_TIMEOUT, self.long_poll_timeout + 10.0)
         )
-        if self.reactions:
-            try:
-                await self._api_post("/self/update/", {"settings": {"get_reactions": True}})
-            except Exception as exc:  # noqa: BLE001 — без реакций адаптер работает
-                logger.warning("yandex_messenger: не удалось включить события реакций (%s)", exc)
-
         if self.bot_slug:
             try:
                 await self._load_runtime()
@@ -498,6 +496,10 @@ class YandexMessengerAdapter(BasePlatformAdapter):
 
         self.bot_login = info.get("login")
         self.bot_id = info.get("id")
+
+        # Флаг живёт на стороне бота, поэтому выставляем его явно в обе стороны:
+        # иначе YANDEX_MESSENGER_REACTIONS=false не выключит то, что было включено.
+        await self._sync_reaction_settings(self.reactions)
         if info.get("webhook_url"):
             logger.warning(
                 "yandex_messenger: у бота задан webhook_url=%s — getUpdates не будет "
@@ -877,6 +879,16 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             logger.info("yandex_messenger: закрепить палитру не удалось (%s)", exc)
             return False
 
+    async def _sync_reaction_settings(self, enabled: bool) -> None:
+        """Привести настройку ``get_reactions`` на стороне бота к нашему значению."""
+        try:
+            await self._api_post("/self/update/", {"settings": {"get_reactions": bool(enabled)}})
+        except Exception as exc:  # noqa: BLE001 — без реакций адаптер работает
+            logger.warning(
+                "yandex_messenger: настройка реакций не применена (get_reactions=%s): %s",
+                bool(enabled), exc,
+            )
+
     async def _handle_reaction(self, update: dict) -> None:
         """Реакция пользователя → хук ядра (``reaction:added`` / ``reaction:removed``)."""
         event = update.get("reaction") or {}
@@ -898,6 +910,13 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             "reaction_type": str(reaction.get("type") or ""),
             "raw": update,
         }
+        if not sender.get("robot") and not await self._sender_allowed(
+            sender, ctx["chat_type"], ctx["chat_id"]
+        ):
+            logger.debug(
+                "yandex_messenger: реакция от постороннего %r проигнорирована", ctx["user_id"]
+            )
+            return
         handler = getattr(self, "_reaction_handler", None)
         if handler is None:
             logger.debug("yandex_messenger: реакция %r без обработчика", ctx["reaction"])
@@ -914,14 +933,14 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         """Поставить (или снять) реакцию. Идемпотентно по документации."""
         if self._client is None:
             return False
-        payload: dict[str, Any] = {
-            **_send_target(chat_id),
-            "message_id": int(message_id),
-            "reaction": None if remove else {"type": "default_reaction", "name": str(name)},
-        }
-        if thread_id is not None:
-            payload["thread_id"] = int(thread_id)
         try:
+            payload: dict[str, Any] = {
+                **_send_target(chat_id),
+                "message_id": int(message_id),
+                "reaction": None if remove else {"type": "default_reaction", "name": str(name)},
+            }
+            if thread_id is not None:
+                payload["thread_id"] = int(thread_id)
             await self._api_post("/messages/sendReaction/", payload)
             return True
         except Exception as exc:  # noqa: BLE001 — реакция не критична
@@ -1189,6 +1208,11 @@ class YandexMessengerAdapter(BasePlatformAdapter):
                 chunk_flags = dict(flags)
                 if quote and _send_reply_target(reply_to, index):
                     chunk_flags["reply_quote"] = quote
+                elif quote and index == 0:
+                    logger.debug(
+                        "yandex_messenger: reply_quote без числового reply_to (%r) — пропущен",
+                        reply_to,
+                    )
                 payload = self._text_payload(
                     chat_id,
                     chunk,
@@ -1247,8 +1271,14 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         for key in ("important", "disable_notification", "disable_web_page_preview"):
             if key in metadata:
                 flags[key] = bool(metadata[key])
-        if metadata.get("thread_id"):
-            flags["thread_id"] = int(metadata["thread_id"])
+        raw_thread = metadata.get("thread_id")
+        if raw_thread:
+            try:
+                flags["thread_id"] = int(raw_thread)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "yandex_messenger: thread_id=%r не число — параметр пропущен", raw_thread
+                )
         quote = metadata.get("reply_quote")
         if quote:
             # Цитата допустима только вместе с reply_message_id — решает вызывающий.
@@ -1350,16 +1380,28 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             resp = await self._client.get(raw)
             if getattr(resp, "status_code", 0) != 200:
                 raise YandexApiError(f"картинка не скачана: HTTP {resp.status_code}")
+            declared = int((getattr(resp, "headers", {}) or {}).get("content-length") or 0)
+            if declared > MAX_ATTACHMENT_BYTES:
+                raise YandexApiError(
+                    f"картинка слишком большая: {declared} байт (лимит {MAX_ATTACHMENT_BYTES})"
+                )
             data = bytes(getattr(resp, "content", b"") or b"")
             name = Path(raw.split("?")[0]).name or "image.jpg"
         else:
             path = Path(raw)
             if not path.is_file():
                 raise YandexApiError(f"файл не найден: {source}")
+            if path.stat().st_size > MAX_ATTACHMENT_BYTES:
+                raise YandexApiError(
+                    f"картинка слишком большая: {path.stat().st_size} байт "
+                    f"(лимит {MAX_ATTACHMENT_BYTES})"
+                )
             data = path.read_bytes()
             name = path.name
         if not data:
             raise YandexApiError(f"пустая картинка: {source}")
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise YandexApiError(f"картинка слишком большая: {len(data)} байт")
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
         return data, name, mime
 
@@ -1367,10 +1409,12 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         self, chat_id: str, images: list[tuple[str, str]],
         metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0,
     ) -> SendResult:
-        """Альбом одним сообщением (``sendGallery``) вместо N отдельных.
+        """Альбом через ``sendGallery``: до ``MAX_GALLERY_IMAGES`` картинок за запрос.
 
-        Одна картинка тоже идёт альбомом: так не нужен временный файл и не
-        теряется текст подписи от вызывающего.
+        ``human_delay`` не используется — паузы между отдельными сообщениями здесь
+        нет, альбом уходит одним запросом (батчи идут подряд).
+        Частичный провал не скрывается: успех остаётся истинным, но перечень
+        отброшенных картинок уходит в ``raw_response["partial_failures"]``.
         """
         if self._client is None:
             return SendResult(success=False, error="Not connected", retryable=True)
@@ -1387,21 +1431,37 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             files.append(("images", (name, data, mime)))
         if not files:
             return SendResult(success=False, error="; ".join(failures) or "нет картинок")
-        try:
-            resp = await self._client.post(
-                f"{self.api_url}/messages/sendGallery/",
-                data=_send_target(chat_id),
-                files=files,
-                headers=self._headers(),
-            )
-            data = self._decode(resp, "/messages/sendGallery/")
-        except YandexApiError as exc:
-            return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
-        except Exception as exc:  # noqa: BLE001
-            return SendResult(success=False, error=str(exc), retryable=True)
+        sent_ids: list[str] = []
+        for start in range(0, len(files), MAX_GALLERY_IMAGES):
+            batch = files[start:start + MAX_GALLERY_IMAGES]
+            try:
+                resp = await self._client.post(
+                    f"{self.api_url}/messages/sendGallery/",
+                    data=_send_target(chat_id),
+                    files=batch,
+                    headers=self._headers(),
+                )
+                data = self._decode(resp, "/messages/sendGallery/")
+            except YandexApiError as exc:
+                failures.append(f"альбом {start // MAX_GALLERY_IMAGES + 1}: {exc}")
+                if not sent_ids:
+                    return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
+                break
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"альбом {start // MAX_GALLERY_IMAGES + 1}: {exc}")
+                if not sent_ids:
+                    return SendResult(success=False, error=str(exc), retryable=True)
+                break
+            sent_ids.append(str(data.get("message_id")))
         if failures:
             logger.warning("yandex_messenger: часть картинок не ушла: %s", "; ".join(failures))
-        return SendResult(success=True, message_id=str(data.get("message_id")))
+        return SendResult(
+            success=True,
+            message_id=sent_ids[-1],
+            continuation_message_ids=tuple(sent_ids),
+            error="; ".join(failures) or None,
+            raw_response={"partial_failures": failures} if failures else None,
+        )
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         meta = self._chat_meta.get(chat_id) or {}
