@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 — 2026-11-29
+
+- **Forwarded attachments**: `forwarded_messages[].images` / `.file` are now downloaded like any
+  other attachment (same payload shape — confirmed by capturing a real forwarded photo:
+  `images` inside the forwarded element with `?size=` variants). Notes read
+  "пересланное вложение: …". Previously only the forwarded text reached the agent.
+- `YANDEX_MESSENGER_DUMP_UPDATES=<path>`: opt-in JSONL dump of raw updates, for shapes the docs
+  do not describe.
+- 50 tests (was 47).
+
 ## 0.3.1 — 2026-11-29
 
 Fixes from the self-review:

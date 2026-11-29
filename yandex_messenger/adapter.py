@@ -1,45 +1,3 @@
-"""Yandex Messenger (Яндекс 360 для бизнеса) bot adapter for Hermes Agent.
-
-Транспорт: длинный опрос ``/messages/getUpdates`` внутрь, REST ``sendText`` /
-``sendImage`` / ``sendFile`` наружу. Внешних SDK не нужно — только httpx, он у
-Hermes уже есть.
-
-Что важно знать про этот API (проверено по документации
-https://yandex.ru/dev/messenger/doc/ru/api-requests/update-polling):
-
-* ``getUpdates`` не «длинный» опрос в смысле Telegram — параметра ``timeout``
-  нет, запрос возвращается сразу. Поэтому опрос идёт с паузой
-  ``YANDEX_MESSENGER_POLL_INTERVAL`` (по умолчанию 2 с).
-* ``getUpdates`` УДАЛЯЕТ все обновления с ``update_id < offset``. Если держать
-  offset только в памяти, рестарт шлюза теряет накопившиеся сообщения молча.
-  Поэтому offset лежит в файле состояния профиля.
-* Webhook и polling взаимоисключающи: если у бота задан ``webhook_url``,
-  ``getUpdates`` перестаёт отдавать обновления. Здесь только polling.
-* Ровно один из ``chat_id`` / ``user_id`` / ``login`` в запросе на отправку.
-  В ``send`` поддерживаются ``chat_id`` как есть, ``user_id:<uuid>`` и
-  голый ``login@домен``.
-* Лимит текста — 6000 символов; режем на 4000, чтобы не упираться в край и
-  оставить место под префиксы движка.
-
-Конфигурация (``config.yaml`` → ``gateway.platforms.yandex_messenger.extra``
-либо переменные окружения, env выигрывает): ``token``/``YANDEX_MESSENGER_TOKEN``,
-``api_url``/``YANDEX_MESSENGER_API_URL``, ``poll_interval``/
-``YANDEX_MESSENGER_POLL_INTERVAL``, ``YANDEX_MESSENGER_HOME_CHANNEL``,
-``YANDEX_MESSENGER_ALLOWED_USERS``, ``YANDEX_MESSENGER_ALLOW_ALL_USERS``.
-Конфиг может приходить из реестра ботов портала: если задан ``bot_slug``, адаптер
-на старте забирает токен и настройки из ``GET {auth_url}/bots/{slug}/runtime``
-(и перепроверяет раз в 10 минут), а раз в 2 минуты отмечается heartbeat'ом —
-в портале видно, какой профиль на каком хосте держит этого бота. Токен из
-регистра перекрывает ``YANDEX_MESSENGER_TOKEN``; при недоступности портала
-остаётся env-токен, чтобы бот не падал вместе с auth-service.
-
-Если задан ``auth_url``/``YANDEX_MESSENGER_AUTH_URL`` и сервисный токен — доступ
-решает внешний портал: guid из обновления ищется в auth-service
-(``GET /users/by-messenger/{guid}``), активная учётка пускает, остальных бот
-отклоняет. Это и есть «раздача доступов через портал»: привязал guid в карточке
-пользователя — человек сразу может писать боту.
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -208,10 +166,16 @@ def _full_size_variant(gallery: Any) -> Optional[dict]:
     )
 
 
-def _update_attachments(update: dict) -> list[dict[str, Any]]:
-    """Вложения обновления, готовые к скачиванию: ``file_id``, имя, вид, размер."""
+def _attachments_from(payload: dict, *, forwarded: bool = False) -> list[dict[str, Any]]:
+    """Вложения одного сообщения: ``images`` (галереи) и ``file``.
+
+    Форма одинаковая у обычного сообщения и у элемента ``forwarded_messages``
+    (проверено живым апдейтом 29.11.2026: внутри пересланного те же ``images``
+    с вариантами ``?size=``). ``forwarded`` помечает происхождение, чтобы
+    пометка в тексте была честной.
+    """
     attachments: list[dict[str, Any]] = []
-    for index, gallery in enumerate(update.get("images") or []):
+    for index, gallery in enumerate(payload.get("images") or []):
         variant = _full_size_variant(gallery if isinstance(gallery, list) else [gallery])
         if not variant:
             continue
@@ -220,17 +184,27 @@ def _update_attachments(update: dict) -> list[dict[str, Any]]:
             "name": str(variant.get("name") or f"image-{index + 1}.jpg"),
             "kind": "image",
             "size": _as_int(variant.get("size")),
+            "forwarded": forwarded,
         })
-    file_info = update.get("file") or {}
-    if file_info.get("id"):
+    file_info = payload.get("file") or {}
+    if isinstance(file_info, dict) and file_info.get("id"):
         attachments.append({
             "file_id": str(file_info["id"]),
             "name": str(file_info.get("name") or "file"),
             "kind": "document",
             "size": _as_int(file_info.get("size")),
+            "forwarded": forwarded,
         })
     return attachments
 
+
+def _update_attachments(update: dict) -> list[dict[str, Any]]:
+    """Вложения обновления, готовые к скачиванию: обычные и пересланные."""
+    attachments = _attachments_from(update)
+    for item in update.get("forwarded_messages") or []:
+        if isinstance(item, dict):
+            attachments.extend(_attachments_from(item, forwarded=True))
+    return attachments
 
 
 class YandexMessengerAdapter(BasePlatformAdapter):
@@ -274,6 +248,12 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         # Закреплённая палитра команд: голая /commands превращается в кнопки.
         raw_palette = _extra_or_secret(extra, "command_palette", "YANDEX_MESSENGER_COMMAND_PALETTE")
         self.command_palette = _bool_option(raw_palette, True, name="YANDEX_MESSENGER_COMMAND_PALETTE")
+        # Отладка: складывать сырые апдейты в файл (JSON Lines). Нужно, чтобы
+        # разбирать формы, которых нет в документации (например, пересылки).
+        self.dump_updates = str(
+            _extra_or_secret(extra, "dump_updates", "YANDEX_MESSENGER_DUMP_UPDATES") or ""
+        ).strip()
+
         raw_pin = _extra_or_secret(extra, "palette_pin", "YANDEX_MESSENGER_PALETTE_PIN")
         self.palette_pin = _bool_option(raw_pin, True, name="YANDEX_MESSENGER_PALETTE_PIN")
 
@@ -408,24 +388,25 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         вложение не должно рвать сообщение целиком.
         """
         name = item.get("name") or "вложение"
+        label = f"пересланное вложение: {name}" if item.get("forwarded") else f"вложение: {name}"
         declared = _as_int(item.get("size"))
         if declared > MAX_ATTACHMENT_BYTES:
             logger.warning(
                 "yandex_messenger: %s — %s байт, больше лимита %s",
                 name, declared, MAX_ATTACHMENT_BYTES,
             )
-            return {"note": f"[вложение: {name} — слишком большое, не скачано]"}
+            return {"note": f"[{label} — слишком большое, не скачано]"}
         try:
             data, mime = await self._fetch_file_bytes(str(item["file_id"]))
         except Exception as exc:  # noqa: BLE001
             logger.warning("yandex_messenger: вложение %s не скачано (%s)", name, exc)
-            return {"note": f"[вложение: {name} — не удалось скачать]"}
+            return {"note": f"[{label} — не удалось скачать]"}
         if len(data) > MAX_ATTACHMENT_BYTES:
             logger.warning(
                 "yandex_messenger: %s — %s байт после скачивания, больше лимита",
                 name, len(data),
             )
-            return {"note": f"[вложение: {name} — слишком большое, не сохранено]"}
+            return {"note": f"[{label} — слишком большое, не сохранено]"}
         try:
             cached = await cache_media_bytes_async(
                 data,
@@ -437,7 +418,7 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             logger.warning("yandex_messenger: вложение %s не сохранено (%s)", name, exc)
             cached = None
         if cached is None:
-            return {"note": f"[вложение: {name} — не удалось сохранить]"}
+            return {"note": f"[{label} — не удалось сохранить]"}
         return {
             "path": cached.path,
             "media_type": cached.media_type,
@@ -971,7 +952,20 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             }
         self._chat_meta.setdefault(chat_id, {"type": chat_type, "name": chat_id})
 
+    def _dump_update(self, update: dict) -> None:
+        """Одна строка JSON на апдейт — для разбора недокументированных форм."""
+        try:
+            path = Path(self.dump_updates).expanduser()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(update, ensure_ascii=False) + "\n")
+        except Exception as exc:  # noqa: BLE001 — отладка не должна ломать приём
+            logger.warning("yandex_messenger: дамп апдейта не записан (%s)", exc)
+
     async def _handle_update(self, update: dict) -> None:
+        if self.dump_updates:
+            self._dump_update(update)
+
         # Реакции и изменения состава чата приходят только при включённых
         # флагах бота и агенту сейчас не нужны.
         if update.get("reaction") or update.get("chat_members_update"):

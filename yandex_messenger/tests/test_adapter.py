@@ -160,7 +160,8 @@ def test_full_size_variant_prefers_original_over_previews():
     ]
     assert ym._full_size_variant(gallery)["file_id"] == "file/abc"
     assert ym._update_attachments({"images": [gallery]}) == [
-        {"file_id": "file/abc", "name": "photo.jpeg", "kind": "image", "size": 415}
+        {"file_id": "file/abc", "name": "photo.jpeg", "kind": "image", "size": 415,
+         "forwarded": False}
     ]
 
 
@@ -176,7 +177,8 @@ def test_full_size_variant_falls_back_to_largest_preview():
 def test_update_attachments_reads_document_and_skips_sticker():
     document = {"file": {"id": "file/doc", "name": "отчет.pdf", "size": 1024}}
     assert ym._update_attachments(document) == [
-        {"file_id": "file/doc", "name": "отчет.pdf", "kind": "document", "size": 1024}
+        {"file_id": "file/doc", "name": "отчет.pdf", "kind": "document", "size": 1024,
+         "forwarded": False}
     ]
     # У стикера нет тела, которое можно скачать: остаётся пометка в тексте.
     assert ym._update_attachments({"sticker": {"id": "s1"}}) == []
@@ -1007,3 +1009,85 @@ async def test_chat_title_lookup_is_bounded(tmp_path):
     await adapter._ensure_chat_title("chat-1", "group")
     assert time.monotonic() - started < ym.CHAT_LIST_TIMEOUT + 1
     assert adapter._chat_meta["chat-1"]["name"] == "chat-1"
+
+
+@pytest.mark.asyncio
+async def test_dump_updates_writes_jsonl(tmp_path):
+    adapter = make_adapter(tmp_path)
+    # В боевом .env может быть свой DUMP_UPDATES — он выигрывает у extra.
+    adapter.dump_updates = str(tmp_path / "updates.jsonl")
+    adapter.auth_url = ""
+    adapter.handle_message = lambda event: None
+
+    async def noop(event):
+        return None
+
+    adapter.handle_message = noop
+    update = {"update_id": 61, "message_id": 3, "chat": {"id": "c", "type": "private"},
+              "from": {"id": "u"}, "text": "привет"}
+    await adapter._handle_update(update)
+
+    lines = (tmp_path / "updates.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["update_id"] == 61
+
+
+# ── пересылка: реальная форма апдейта от 29.11.2026 ─────────────────────────
+
+FORWARDED_IMAGE_UPDATE = {
+    "from": {"id": "776c6700", "display_name": "Александр Житнич", "robot": False},
+    "chat": {"type": "private", "id": "chat-1"},
+    "timestamp": 1795967107,
+    "message_id": 1795967107479007,
+    "update_id": 3705818527,
+    "forwarded_messages": [{
+        "from": {"id": "bot-id", "display_name": "Айс", "robot": True},
+        "chat": {"type": "private", "id": "chat-1"},
+        "timestamp": 1795957644,
+        "message_id": 1795957644218007,
+        "images": [[
+            {"file_id": "file/7512fbd2?size=small", "width": 150, "height": 75},
+            {"file_id": "file/7512fbd2?size=middle-400", "width": 400, "height": 200},
+            {"file_id": "file/7512fbd2", "width": 640, "height": 320, "size": 5193,
+             "name": "yandex_test.png"},
+        ]],
+    }],
+}
+
+
+def test_forwarded_image_is_collected():
+    attachments = ym._update_attachments(FORWARDED_IMAGE_UPDATE)
+    assert attachments == [{
+        "file_id": "file/7512fbd2",
+        "name": "yandex_test.png",
+        "kind": "image",
+        "size": 5193,
+        "forwarded": True,
+    }]
+
+
+@pytest.mark.asyncio
+async def test_forwarded_image_reaches_the_event(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter._mark_connected = lambda *a, **kw: None
+
+    async def fake_cache(data, *, filename="", mime_type="", default_kind=None):
+        return FakeCached(path="/tmp/hermes_cache/fwd.png", media_type="image/png",
+                          kind="image", display_name=filename)
+
+    monkeypatch.setattr(ym, "cache_media_bytes_async", fake_cache)
+    adapter._client = FakeClient([FakeResponse(status=200, content=b"\x89PNG",
+                                               headers={"content-type": "image/png"})])
+    captured = []
+
+    async def fake_handle(event):
+        captured.append(event)
+
+    adapter.handle_message = fake_handle
+    await adapter._handle_update(FORWARDED_IMAGE_UPDATE)
+
+    event = captured[0]
+    assert event.message_type is ym.MessageType.PHOTO
+    assert event.media_urls == ["/tmp/hermes_cache/fwd.png"]
+    assert event.media_types == ["image/png"]
+    assert "forwarded_messages" in event.raw_message

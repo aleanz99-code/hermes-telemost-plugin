@@ -90,6 +90,9 @@ PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
 hermes plugins validate ~/.hermes/plugins/yandex_messenger
 ```
 
-Пересланные сообщения (`forwarded_messages`) разбираются только на текст: вложенные в них
-картинки и файлы не скачиваются. Если это понадобится — `forwarded_messages[].file/images`
-можно прогнать тем же `_update_attachments`, но вызовется это отдельным изменением.
+Пересланные сообщения разбираются целиком: `forwarded_messages[].images` и
+`forwarded_messages[].file` качаются тем же путём, что и обычные вложения (форма совпадает),
+в пометке пишется «пересланное вложение». Проверено живым апдейтом 29.11.2026.
+
+Для разбора недокументированных форм есть `YANDEX_MESSENGER_DUMP_UPDATES=<путь>`: каждый
+сырой апдейт дописывается строкой JSON. По умолчанию выключено.
