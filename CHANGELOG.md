@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3 — 2026-11-29
+
+- Connect log reports the actual intake mode (`long polling, timeout 25 s` vs `опрос каждые N с`)
+  instead of always claiming a 2 s interval.
+
 ## 0.3.2 — 2026-11-29
 
 - **Forwarded attachments**: `forwarded_messages[].images` / `.file` are now downloaded like any
