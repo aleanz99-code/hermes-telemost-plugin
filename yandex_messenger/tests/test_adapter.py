@@ -339,8 +339,11 @@ async def test_connect_without_token_fails_fast(tmp_path):
 @pytest.mark.asyncio
 async def test_connect_reads_self_info_and_warns_on_webhook(tmp_path, monkeypatch, caplog):
     adapter = make_adapter(tmp_path)
-    fake = FakeClient([{"ok": True, "id": "bot-id", "login": "kiosk-bot",
-                        "webhook_url": "https://example.org/hook"}])
+    fake = FakeClient([
+        {"ok": True},  # /self/update: включаем события реакций
+        {"ok": True, "id": "bot-id", "login": "kiosk-bot",
+         "webhook_url": "https://example.org/hook"},
+    ])
     # connect() создаёт собственный httpx-клиент — подменяем фабрику, а не поле.
     monkeypatch.setattr(ym, "httpx", SimpleNamespace(AsyncClient=lambda **kw: fake))
     adapter._mark_connected = lambda *a, **kw: None
@@ -963,7 +966,7 @@ async def test_send_buttons_reports_continuation_ids(tmp_path):
     adapter = make_adapter(tmp_path)
     adapter._client = FakeClient([{"ok": True, "message_id": 801},
                                   {"ok": True, "message_id": 802}])
-    result = await adapter.send_buttons("chat-1", "x" * 4500, [{"title": "x", "directives": []}])
+    result = await adapter.send_buttons("chat-1", "x" * 6500, [{"title": "x", "directives": []}])
     assert result.message_id == "802"
     assert result.continuation_message_ids == ("801",)
 
@@ -1091,3 +1094,94 @@ async def test_forwarded_image_reaches_the_event(tmp_path, monkeypatch):
     assert event.media_urls == ["/tmp/hermes_cache/fwd.png"]
     assert event.media_types == ["image/png"]
     assert "forwarded_messages" in event.raw_message
+
+
+# ── реакции, флаги, альбом ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_send_reaction_payload(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    assert await adapter.send_reaction("chat-1", "42", "like") is True
+    call = adapter._client.calls[0]
+    assert call["url"].endswith("/messages/sendReaction/")
+    assert call["json"]["message_id"] == 42
+    assert call["json"]["reaction"] == {"type": "default_reaction", "name": "like"}
+
+    assert await adapter.send_reaction("chat-1", "42", remove=True) is True
+    assert adapter._client.calls[1]["json"]["reaction"] is None
+
+
+@pytest.mark.asyncio
+async def test_inbound_reaction_reaches_handler(tmp_path):
+    adapter = make_adapter(tmp_path)
+    seen = []
+
+    async def handler(ctx):
+        seen.append(ctx)
+
+    adapter.set_reaction_handler(handler)
+    await adapter._handle_update({
+        "update_id": 71,
+        "chat": {"id": "chat-1", "type": "group"},
+        "from": {"id": "uuid-1", "display_name": "Иван"},
+        "reaction": {
+            "message_id": 555,
+            "action": "add",
+            "reaction": {"type": "default_reaction", "name": "like"},
+        },
+    })
+    assert len(seen) == 1
+    ctx = seen[0]
+    assert ctx["event_name"] == "reaction:added"
+    assert ctx["message_id"] == 555 and ctx["reaction"] == "like"
+    assert ctx["user_id"] == "uuid-1"
+
+    await adapter._handle_update({
+        "update_id": 72,
+        "chat": {"id": "chat-1", "type": "group"},
+        "from": {"id": "uuid-1"},
+        "reaction": {"message_id": 555, "action": "remove",
+                     "reaction": {"type": "default_reaction", "name": "like"}},
+    })
+    assert seen[1]["event_name"] == "reaction:removed"
+
+
+@pytest.mark.asyncio
+async def test_message_flags_from_metadata(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    await adapter.send(
+        "chat-1", "тревога",
+        metadata={"important": True, "disable_notification": True, "disable_web_page_preview": True},
+    )
+    sent = adapter._client.calls[0]["json"]
+    assert sent["important"] is True
+    assert sent["disable_notification"] is True
+    assert sent["disable_web_page_preview"] is True
+
+
+@pytest.mark.asyncio
+async def test_reply_quote_only_with_reply(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    await adapter.send("chat-1", "ответ", reply_to="77", metadata={"reply_quote": "фрагмент"})
+    sent = adapter._client.calls[0]["json"]
+    assert sent["reply_message_id"] == 77 and sent["reply_quote"] == "фрагмент"
+
+
+@pytest.mark.asyncio
+async def test_gallery_sends_all_images_in_one_call(tmp_path):
+    adapter = make_adapter(tmp_path)
+    first = tmp_path / "a.png"
+    second = tmp_path / "b.png"
+    first.write_bytes(b"\x89PNG-a")
+    second.write_bytes(b"\x89PNG-b")
+    adapter._client = FakeClient([{"ok": True, "message_id": 910}])
+
+    result = await adapter.send_multiple_images("chat-1", [(str(first), "a"), (str(second), "b")])
+    assert result.success is True and result.message_id == "910"
+    call = adapter._client.calls[0]
+    assert call["url"].endswith("/messages/sendGallery/")
+    assert len(call["files"]) == 2

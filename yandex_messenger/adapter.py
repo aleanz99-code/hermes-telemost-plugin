@@ -33,8 +33,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_API_URL = "https://botapi.messenger.yandex.net/bot/v1"
 DEFAULT_POLL_INTERVAL = 2.0
 DEFAULT_LIMIT = 100
-#: API принимает до 6000 символов; 4000 оставляет запас на префиксы и хвосты.
-MAX_TEXT_LENGTH = 4000
+#: API принимает до 6000 символов; 5900 оставляет запас на префиксы.
+MAX_TEXT_LENGTH = 5900
 #: Пауза перед повтором после ошибки сети/5xx (секунды, с удвоением).
 RETRY_BACKOFF = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
 HTTP_TIMEOUT = 30.0
@@ -99,6 +99,11 @@ def _split_text(text: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
     if rest:
         chunks.append(rest)
     return chunks
+
+
+def _send_reply_target(reply_to: Optional[str], index: int) -> bool:
+    """Ответ возможен только на первом куске и при числовом ``reply_to``."""
+    return bool(index == 0 and reply_to and str(reply_to).isdigit())
 
 
 def _send_target(chat_id: str) -> dict[str, str]:
@@ -248,6 +253,10 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         # Закреплённая палитра команд: голая /commands превращается в кнопки.
         raw_palette = _extra_or_secret(extra, "command_palette", "YANDEX_MESSENGER_COMMAND_PALETTE")
         self.command_palette = _bool_option(raw_palette, True, name="YANDEX_MESSENGER_COMMAND_PALETTE")
+        # Реакции: бот ставит и получает их (настройку включаем в connect()).
+        raw_reactions = _extra_or_secret(extra, "reactions", "YANDEX_MESSENGER_REACTIONS")
+        self.reactions = _bool_option(raw_reactions, True, name="YANDEX_MESSENGER_REACTIONS")
+
         # Отладка: складывать сырые апдейты в файл (JSON Lines). Нужно, чтобы
         # разбирать формы, которых нет в документации (например, пересылки).
         self.dump_updates = str(
@@ -461,6 +470,12 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         self._client = httpx.AsyncClient(
             timeout=max(HTTP_TIMEOUT, self.long_poll_timeout + 10.0)
         )
+        if self.reactions:
+            try:
+                await self._api_post("/self/update/", {"settings": {"get_reactions": True}})
+            except Exception as exc:  # noqa: BLE001 — без реакций адаптер работает
+                logger.warning("yandex_messenger: не удалось включить события реакций (%s)", exc)
+
         if self.bot_slug:
             try:
                 await self._load_runtime()
@@ -862,6 +877,57 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             logger.info("yandex_messenger: закрепить палитру не удалось (%s)", exc)
             return False
 
+    async def _handle_reaction(self, update: dict) -> None:
+        """Реакция пользователя → хук ядра (``reaction:added`` / ``reaction:removed``)."""
+        event = update.get("reaction") or {}
+        if not isinstance(event, dict):
+            return
+        chat = update.get("chat") or {}
+        sender = update.get("from") or {}
+        reaction = event.get("reaction") or {}
+        action = str(event.get("action") or "add")
+        ctx = {
+            "event_name": "reaction:added" if action == "add" else "reaction:removed",
+            "platform": "yandex_messenger",
+            "chat_id": str(chat.get("id") or ""),
+            "chat_type": _CHAT_TYPES.get(str(chat.get("type") or ""), "group"),
+            "message_id": event.get("message_id") or update.get("message_id"),
+            "user_id": str(sender.get("id") or ""),
+            "user_name": sender.get("display_name") or sender.get("login") or "",
+            "reaction": str(reaction.get("name") or ""),
+            "reaction_type": str(reaction.get("type") or ""),
+            "raw": update,
+        }
+        handler = getattr(self, "_reaction_handler", None)
+        if handler is None:
+            logger.debug("yandex_messenger: реакция %r без обработчика", ctx["reaction"])
+            return
+        try:
+            await handler(ctx)
+        except Exception:  # noqa: BLE001 — реакция не повод рвать цикл
+            logger.warning("yandex_messenger: обработчик реакции упал", exc_info=True)
+
+    async def send_reaction(
+        self, chat_id: str, message_id: Any, name: str = "like", *,
+        remove: bool = False, thread_id: Optional[int] = None,
+    ) -> bool:
+        """Поставить (или снять) реакцию. Идемпотентно по документации."""
+        if self._client is None:
+            return False
+        payload: dict[str, Any] = {
+            **_send_target(chat_id),
+            "message_id": int(message_id),
+            "reaction": None if remove else {"type": "default_reaction", "name": str(name)},
+        }
+        if thread_id is not None:
+            payload["thread_id"] = int(thread_id)
+        try:
+            await self._api_post("/messages/sendReaction/", payload)
+            return True
+        except Exception as exc:  # noqa: BLE001 — реакция не критична
+            logger.warning("yandex_messenger: реакция не поставлена (%s)", exc)
+            return False
+
     async def _send_exec_approval_prompt(self, prompt: Any) -> SendResult:
         """Кнопки подтверждения: нажатие уходит как server_action в bot_request."""
         buttons = [
@@ -973,8 +1039,11 @@ class YandexMessengerAdapter(BasePlatformAdapter):
 
         # Реакции и изменения состава чата приходят только при включённых
         # флагах бота и агенту сейчас не нужны.
-        if update.get("reaction") or update.get("chat_members_update"):
+        if update.get("reaction"):
+            await self._handle_reaction(update)
             return
+        if update.get("chat_members_update"):
+            return  # состав чата агенту сейчас не нужен
 
         # Нажатие кнопки с директивой server_action: сообщения в чате нет,
         # приходит только bot_request — его надо развести на действия Hermes.
@@ -1114,11 +1183,17 @@ class YandexMessengerAdapter(BasePlatformAdapter):
 
         sent_ids: list[str] = []
         try:
+            flags = self._message_flags(metadata)
+            quote = flags.pop("reply_quote", None)
             for index, chunk in enumerate(chunks):
+                chunk_flags = dict(flags)
+                if quote and _send_reply_target(reply_to, index):
+                    chunk_flags["reply_quote"] = quote
                 payload = self._text_payload(
                     chat_id,
                     chunk,
                     reply_to=reply_to if index == 0 else None,
+                    flags=chunk_flags,
                 )
                 data = await self._api_post("/messages/sendText/", payload)
                 sent_ids.append(str(data.get("message_id")))
@@ -1141,6 +1216,7 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         message_id: Optional[Any] = None,
         suggest_buttons: Optional[dict[str, Any]] = None,
+        flags: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Тело `sendText` в одном месте: и отправка, и правка, и кнопки.
 
@@ -1158,7 +1234,26 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             payload["reply_message_id"] = int(reply_to)
         if suggest_buttons:
             payload["suggest_buttons"] = suggest_buttons
+        if flags:
+            payload.update(flags)
         return payload
+
+    @staticmethod
+    def _message_flags(metadata: Optional[dict[str, Any]]) -> dict[str, Any]:
+        """Флаги сообщения из metadata: важность, тишина, разворот ссылок, тред."""
+        if not isinstance(metadata, dict):
+            return {}
+        flags: dict[str, Any] = {}
+        for key in ("important", "disable_notification", "disable_web_page_preview"):
+            if key in metadata:
+                flags[key] = bool(metadata[key])
+        if metadata.get("thread_id"):
+            flags["thread_id"] = int(metadata["thread_id"])
+        quote = metadata.get("reply_quote")
+        if quote:
+            # Цитата допустима только вместе с reply_message_id — решает вызывающий.
+            flags["reply_quote"] = str(quote)
+        return flags
 
     def _message_type_for_kind(self, kind: Optional[str]) -> MessageType:
         """Вид вложения → тип события. Голосовые идут как audio/* и должны
@@ -1243,6 +1338,69 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         if caption:
             # У sendImage/sendFile нет подписи — отправляем отдельным сообщением.
             await self.send(chat_id, caption)
+        return SendResult(success=True, message_id=str(data.get("message_id")))
+
+    async def _load_image(self, source: str) -> tuple[bytes, str, str]:
+        """Картинка из файла или по URL → (байты, имя, mime)."""
+        raw = str(source or "").strip()
+        if raw.startswith("file://"):
+            raw = raw[len("file://"):]
+        if raw.startswith(("http://", "https://")):
+            assert self._client is not None
+            resp = await self._client.get(raw)
+            if getattr(resp, "status_code", 0) != 200:
+                raise YandexApiError(f"картинка не скачана: HTTP {resp.status_code}")
+            data = bytes(getattr(resp, "content", b"") or b"")
+            name = Path(raw.split("?")[0]).name or "image.jpg"
+        else:
+            path = Path(raw)
+            if not path.is_file():
+                raise YandexApiError(f"файл не найден: {source}")
+            data = path.read_bytes()
+            name = path.name
+        if not data:
+            raise YandexApiError(f"пустая картинка: {source}")
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        return data, name, mime
+
+    async def send_multiple_images(
+        self, chat_id: str, images: list[tuple[str, str]],
+        metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0,
+    ) -> SendResult:
+        """Альбом одним сообщением (``sendGallery``) вместо N отдельных.
+
+        Одна картинка тоже идёт альбомом: так не нужен временный файл и не
+        теряется текст подписи от вызывающего.
+        """
+        if self._client is None:
+            return SendResult(success=False, error="Not connected", retryable=True)
+        if not images:
+            return SendResult(success=False, error="нет картинок")
+        files: list[tuple[str, tuple[str, bytes, str]]] = []
+        failures: list[str] = []
+        for source, _alt in images:
+            try:
+                data, name, mime = await self._load_image(source)
+            except Exception as exc:  # noqa: BLE001 — одна битая картинка не рвёт альбом
+                failures.append(f"{source}: {exc}")
+                continue
+            files.append(("images", (name, data, mime)))
+        if not files:
+            return SendResult(success=False, error="; ".join(failures) or "нет картинок")
+        try:
+            resp = await self._client.post(
+                f"{self.api_url}/messages/sendGallery/",
+                data=_send_target(chat_id),
+                files=files,
+                headers=self._headers(),
+            )
+            data = self._decode(resp, "/messages/sendGallery/")
+        except YandexApiError as exc:
+            return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
+        except Exception as exc:  # noqa: BLE001
+            return SendResult(success=False, error=str(exc), retryable=True)
+        if failures:
+            logger.warning("yandex_messenger: часть картинок не ушла: %s", "; ".join(failures))
         return SendResult(success=True, message_id=str(data.get("message_id")))
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:

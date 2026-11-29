@@ -1,7 +1,7 @@
 name: yandex_messenger
 label: Yandex Messenger
 kind: platform
-version: 0.3.3
+version: 0.4.0
 description: >
   Yandex Messenger (Яндекс 360 для бизнеса) bot adapter for Hermes Agent.
   Long-polling getUpdates in, REST sendText/sendImage/sendFile out.
@@ -56,4 +56,8 @@ optional_env:
   - name: YANDEX_MESSENGER_DUMP_UPDATES
     description: "Отладка: путь к JSONL, куда пишутся сырые апдейты (по умолчанию выключено)"
     prompt: "Dump updates to file (path)"
+    password: false
+  - name: YANDEX_MESSENGER_REACTIONS
+    description: "Реакции: включать get_reactions при подключении (по умолчанию true)"
+    prompt: "Reactions? (true/false)"
     password: false

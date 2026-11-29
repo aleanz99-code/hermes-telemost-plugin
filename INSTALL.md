@@ -115,6 +115,9 @@ PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
 
 ## История версий
 
+- **0.4.0** — реакции в обе стороны (`send_reaction`, события `reaction`,
+  авто-включение `get_reactions`), флаги сообщений (`important`, тишина, превью, тред, цитата),
+  альбомы `sendGallery`, лимит текста 5900.
 - **0.3.2** — пересланные вложения (`forwarded_messages[].images/.file`) скачиваются как обычные;
   опциональный дамп сырых апдейтов `YANDEX_MESSENGER_DUMP_UPDATES`.
 - **0.3.1** — фиксы по ревью: проверка доступа при нажатии кнопки (чужой не подтвердит

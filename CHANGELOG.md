@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 — 2026-11-29
+
+- **Reactions**: `send_reaction()` (set/remove, idempotent) and inbound `reaction` events routed to
+  the core hook (`reaction:added` / `reaction:removed`); `get_reactions` is switched on at connect
+  via `/self/update/` (disable with `YANDEX_MESSENGER_REACTIONS=false`).
+- **Message flags** from `metadata`: `important`, `disable_notification`,
+  `disable_web_page_preview`, `thread_id`, `reply_quote` (quote only with a reply target).
+- **Albums**: `send_multiple_images()` bundles local files or URLs into one `sendGallery` call.
+- Text limit raised 4000 → 5900 (API allows 6000).
+- 55 tests (was 50).
+
 ## 0.3.3 — 2026-11-29
 
 - Connect log reports the actual intake mode (`long polling, timeout 25 s` vs `опрос каждые N с`)

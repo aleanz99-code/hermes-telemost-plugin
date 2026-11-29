@@ -60,6 +60,19 @@
 ядру как есть. Выключается `YANDEX_MESSENGER_COMMAND_PALETTE=false`,
 закрепление — `YANDEX_MESSENGER_PALETTE_PIN=false`.
 
+## Реакции, флаги, альбомы
+
+- Реакции: `send_reaction(chat_id, message_id, name, remove=False)` ставит и снимает
+  (`/messages/sendReaction/`, идемпотентно). Входящие события `reaction` разбираются и уходят
+  в хук ядра (`reaction:added` / `reaction:removed`); чтобы они приходили, при подключении
+  адаптер включает `get_reactions` через `/self/update/`
+  (`YANDEX_MESSENGER_REACTIONS=false` отключает).
+- Флаги сообщения — из `metadata`: `important`, `disable_notification`,
+  `disable_web_page_preview`, `thread_id`, `reply_quote` (цитата работает только вместе с
+  `reply_to`).
+- Альбомы: `send_multiple_images()` собирает картинки (локальные файлы или URL) в один
+  `sendGallery` вместо N отдельных сообщений.
+
 ## Ограничения текущей версии
 
 - Входящие вложения скачиваются: `images` (берётся полноразмерный вариант
