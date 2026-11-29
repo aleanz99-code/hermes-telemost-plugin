@@ -1,15 +1,15 @@
 name: yandex_messenger
-label: Yandex Messenger
+label: Telemost (ex-Yandex Messenger)
 kind: platform
-version: 0.4.2
+version: 0.4.3
 description: >
-  Yandex Messenger (Яндекс 360 для бизнеса) bot adapter for Hermes Agent.
+  Telemost (ex-Yandex Messenger, Яндекс 360 для бизнеса) bot adapter for Hermes Agent.
   Long-polling getUpdates in, REST sendText/sendImage/sendFile out.
   No external SDK — httpx only, which Hermes already ships.
 author: Alexander Zhitnich
 requires_env:
   - name: YANDEX_MESSENGER_TOKEN
-    description: "OAuth-токен бота (Яндекс 360 → Мессенджер → Боты)"
+    description: "OAuth-токен бота (Яндекс 360 → Телемост → Боты)"
     prompt: "Yandex Messenger bot OAuth token"
     password: true
 optional_env:

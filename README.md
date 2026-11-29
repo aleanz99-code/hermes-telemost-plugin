@@ -1,20 +1,28 @@
 # hermes-yandex-messenger
 
-Yandex Messenger (Yandex 360 for Business) **platform plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** — the bot adapter only, no core changes.
+**Platform plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** — chats of
+**Telemost** (formerly Yandex Messenger, Yandex 360 for Business); the bot adapter only, no core
+changes.
+
+> Yandex merged Messenger into Telemost on 2026-09-21: chats, threads, groups and calls now live in
+> Telemost, and the separate Messenger apps no longer receive updates. The Bot API moved to the
+> "Telemost" docs section but keeps its host, `botapi.messenger.yandex.net` (checked 2026-11-29;
+> `botapi.telemost.yandex.net` does not resolve). Plugin identifiers (`yandex_messenger`,
+> `YANDEX_MESSENGER_*`) are unchanged so existing installs keep working.
 
 Inbound by long-polling `getUpdates`; outbound via `sendText` / `sendImage` / `sendFile`. Dependencies: `httpx` (already shipped with Hermes). No SDK, no extra packages.
 
 ```
 plugins/yandex_messenger/
-├── adapter.py        # ~790 lines: polling loop, auth gate, send/chunking/dedup
+├── adapter.py        # ~1580 lines: polling loop, auth gate, send/chunking/dedup
 ├── plugin.yaml       # manifest: requires_env / optional_env
 ├── __init__.py       # register()
-└── tests/            # 23 offline tests, httpx client stubbed
+└── tests/            # 63 offline tests, httpx client stubbed
 ```
 
 ## Why this exists
 
-Hermes has no built-in Yandex Messenger adapter, and the Bot API differs from Telegram in ways that break naive ports:
+Hermes has no built-in Telemost (ex-Yandex Messenger) adapter, and the Bot API differs from Telegram in ways that break naive ports:
 
 - `getUpdates` **deletes** every update below `offset` — the cursor has to live on disk, or a gateway restart silently eats queued messages.
 - Long polling exists (`timeout` up to 25 s), unlike what the old docs claimed — the adapter uses it, with backoff only on errors.
@@ -82,7 +90,7 @@ Optional portal integration (not needed for a standalone install): `YANDEX_MESSE
 
 ```bash
 hermes plugins validate ~/.hermes/plugins/yandex_messenger
-hermes gateway status          # expect a "Yandex Messenger" line, active
+hermes gateway status          # expect a "Telemost (ex-Yandex Messenger)" line, active
 curl -s -H "Authorization: OAuth $TOKEN" https://botapi.messenger.yandex.net/bot/v1/self/get
 ```
 
@@ -99,7 +107,9 @@ Note: if the ambient `.env` carries `BOT_SLUG` / `AUTH_URL`, the adapter talks t
 
 ## Alternatives
 
-Yandex Messenger has Bot API clients, but nothing that plugs into an agent gateway. Surveyed 2026-11-29:
+Telemost / Yandex Messenger has Bot API clients, but nothing that plugs into an agent gateway.
+Surveyed 2026-11-29 — note that projects written after the merge name the platform **Telemost**, while
+older ones keep "yandex-messenger" in the name:
 
 | Project | Language | What it is | Relation to this repo |
 |---|---|---|---|
@@ -109,9 +119,12 @@ Yandex Messenger has Bot API clients, but nothing that plugs into an agent gatew
 | [rekurt/ymsdk](https://github.com/rekurt/ymsdk) | Go | Type-safe SDK, 28 methods, retry + `Retry-After`, idempotency keys | Go lane |
 | [RentCeisy/yandex-messenger-bot-sdk](https://github.com/RentCeisy/yandex-messenger-bot-sdk) | PHP | Composer SDK for `sendMessage` & friends | PHP lane |
 | [conarti/yandex-messenger-mcp](https://github.com/conarti/yandex-messenger-mcp) | TypeScript | MCP server exposing chats/history/threads as tools (cookie transport) | Different integration path: MCP tools, not a gateway platform |
-| Hermes plugin catalog | — | `alice-voice` (Yandex Alice input), dashboard probes | No Yandex Messenger adapter in the catalog |
+| [jchibinin/telemost-claude-bot](https://github.com/jchibinin/telemost-claude-bot) | Python | Claude answering in Telemost (ex-Yandex Messenger) chats over the Bot API | Another LLM wired into the same chats, not a gateway platform |
+| [mikhaylov-ya/telemost-mcp](https://github.com/mikhaylov-ya/telemost-mcp) | Python | Read-only MCP server for Telemost chats (cookie session) | MCP tools, not a gateway platform |
+| [Bezooom/yandex-messenger-native](https://github.com/Bezooom/yandex-messenger-native) | Rust | Native Linux client for Messenger chats (Telemost backend) | Desktop client, different layer |
+| Hermes plugin catalog | — | `alice-voice` (Yandex Alice input), dashboard probes | No Telemost / Yandex Messenger adapter in the catalog |
 
-So: if you need **Hermes to answer in Yandex Messenger as a first-class platform** (sessions, tools, approvals, cron delivery), this repo is the only piece that does that today.
+So: if you need **Hermes to answer in Telemost chats as a first-class platform** (sessions, tools, approvals, cron delivery), this repo is the only piece that does that today.
 
 ## License
 

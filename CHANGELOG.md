@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.3 — 2026-11-29
+
+- **Platform renamed**: on 2026-09-21 Yandex merged Messenger into Telemost — chats, threads,
+  groups and calls now live in Telemost and the standalone Messenger apps are no longer updated.
+  Labels, titles and docs now read "Telemost (ex-Yandex Messenger)"; the Bot API host
+  (`botapi.messenger.yandex.net`) and all plugin identifiers (`yandex_messenger`,
+  `YANDEX_MESSENGER_*`) are unchanged, so existing installs keep working.
+- README alternatives survey refreshed: projects created after the merge name the platform
+  Telemost (`telemost-claude-bot`, `telemost-mcp`, `yandex-messenger-native`).
+- File/test counts in the README updated; README no longer claims 23 tests.
+
 ## 0.4.2 — 2026-11-29
 
 - Documentation and metadata neutralised for public release: no references to internal
