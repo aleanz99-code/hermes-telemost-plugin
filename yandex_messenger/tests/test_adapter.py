@@ -52,10 +52,13 @@ _ensure_platform_registered()
 
 
 class FakeResponse:
-    def __init__(self, payload, status=200):
-        self._payload = payload
+    def __init__(self, payload=None, status=200, content=None, headers=None):
+        self._payload = payload if payload is not None else {}
         self.status_code = status
-        self.text = json.dumps(payload)
+        self.text = json.dumps(self._payload)
+        # Для getFile: тело — сырые байты с настоящим content-type, не JSON.
+        self.content = content if content is not None else self.text.encode()
+        self.headers = headers or {"content-type": "application/json"}
 
     def json(self):
         return self._payload
@@ -71,7 +74,8 @@ class FakeClient:
     def _next(self, payload):
         self.calls.append(payload)
         if self.responses:
-            return FakeResponse(self.responses.pop(0))
+            item = self.responses.pop(0)
+            return item if isinstance(item, FakeResponse) else FakeResponse(item)
         return FakeResponse({"ok": True, "message_id": 1000 + len(self.calls)})
 
     async def get(self, url, params=None, headers=None):
@@ -130,16 +134,46 @@ def test_send_target_selects_exactly_one_addressee():
     assert ym._send_target("ivan@example.org") == {"login": "ivan@example.org"}
 
 
-def test_update_text_marks_attachments_instead_of_dropping_them():
+def test_update_text_keeps_text_and_sticker_note_only():
     image_update = {"text": "что на фото?", "images": [[{"file_id": "f1"}]]}
-    assert "что на фото?" in ym._update_text(image_update)
-    assert "изображение" in ym._update_text(image_update)
+    # Вложения больше не описываются в тексте — их качает адаптер в media_urls.
+    assert ym._update_text(image_update) == "что на фото?"
 
-    file_update = {"file": {"name": "отчет.pdf"}}
-    assert "отчет.pdf" in ym._update_text(file_update)
-
+    assert ym._update_text({"file": {"name": "отчет.pdf"}}) == ""
     assert ym._update_text({"sticker": {"id": "s1"}}) == "[стикер]"
     assert ym._update_text({}) == ""
+
+
+def test_full_size_variant_prefers_original_over_previews():
+    gallery = [
+        {"file_id": "file/abc?size=small", "width": 150, "height": 150},
+        {"file_id": "file/abc?size=middle", "width": 400, "height": 400},
+        {"file_id": "file/abc", "width": 1200, "height": 1200, "size": 415, "name": "photo.jpeg"},
+    ]
+    assert ym._full_size_variant(gallery)["file_id"] == "file/abc"
+    assert ym._update_attachments({"images": [gallery]}) == [
+        {"file_id": "file/abc", "name": "photo.jpeg", "kind": "image", "size": 415}
+    ]
+
+
+def test_full_size_variant_falls_back_to_largest_preview():
+    gallery = [
+        {"file_id": "file/x?size=small", "width": 150, "height": 150},
+        {"file_id": "file/x?size=middle", "width": 400, "height": 400},
+    ]
+    assert ym._full_size_variant(gallery)["file_id"] == "file/x?size=middle"
+    assert ym._full_size_variant([]) is None
+
+
+def test_update_attachments_reads_document_and_skips_sticker():
+    document = {"file": {"id": "file/doc", "name": "отчет.pdf", "size": 1024}}
+    assert ym._update_attachments(document) == [
+        {"file_id": "file/doc", "name": "отчет.pdf", "kind": "document", "size": 1024}
+    ]
+    # У стикера нет тела, которое можно скачать: остаётся пометка в тексте.
+    assert ym._update_attachments({"sticker": {"id": "s1"}}) == []
+    assert ym._update_attachments({}) == []
+
 
 
 def test_forwarded_messages_are_quoted():
@@ -464,3 +498,155 @@ async def test_portal_lookup_is_cached(tmp_path):
 
     assert len(seen) == 2
     assert len(adapter._client.calls) == 1, "второе сообщение берётся из кэша"
+
+
+# ── входящие вложения ───────────────────────────────────────────────────────
+
+
+class FakeCached:
+    """Подмена CachedMedia: путь и MIME фиксированы, байты не нужны."""
+
+    def __init__(self, path="/tmp/hermes_cache/photo.jpeg", media_type="image/jpeg",
+                 kind="image", display_name="photo.jpeg"):
+        self.path = path
+        self.media_type = media_type
+        self.kind = kind
+        self.display_name = display_name
+
+    def context_note(self):
+        return f"[{self.kind} '{self.display_name}' saved at: {self.path}]"
+
+
+@pytest.mark.asyncio
+async def test_inbound_image_is_downloaded_and_attached(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter._mark_connected = lambda *a, **kw: None
+    adapter.auth_url = ""  # боевой .env задаёт AUTH_URL — иначе тест ходит в портал
+    cached_calls = []
+
+    async def fake_cache(data, *, filename="", mime_type="", default_kind=None):
+        cached_calls.append((data, filename, mime_type, default_kind))
+        return FakeCached()
+
+    monkeypatch.setattr(ym, "cache_media_bytes_async", fake_cache)
+    adapter._client = FakeClient([
+        FakeResponse(status=200, content=b"\xff\xd8\xff", headers={"content-type": "image/jpeg"}),
+    ])
+
+    captured = []
+
+    async def fake_handle(event):
+        captured.append(event)
+
+    adapter.handle_message = fake_handle
+    await adapter._handle_update({
+        "update_id": 11,
+        "message_id": 7,
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1", "display_name": "Иван"},
+        "text": "что на фото?",
+        "images": [[
+            {"file_id": "file/abc?size=small", "width": 150, "height": 150},
+            {"file_id": "file/abc", "width": 1200, "height": 1200, "size": 4, "name": "photo.jpeg"},
+        ]],
+    })
+
+    assert len(captured) == 1
+    event = captured[0]
+    assert event.message_type is ym.MessageType.PHOTO
+    assert event.media_urls == ["/tmp/hermes_cache/photo.jpeg"]
+    assert event.media_types == ["image/jpeg"]
+    assert event.media_text_inlined == [False]
+    assert "что на фото?" in event.text and "saved at" in event.text
+    # Скачивали полноразмерный вариант и просили JSON-тело (form-encoded → 415).
+    assert adapter._client.calls[0]["json"] == {"file_id": "file/abc"}
+    assert cached_calls and cached_calls[0][1] == "photo.jpeg"
+    assert cached_calls[0][3] == "image"
+
+
+@pytest.mark.asyncio
+async def test_inbound_document_sets_document_type(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter._mark_connected = lambda *a, **kw: None
+    adapter.auth_url = ""  # боевой .env задаёт AUTH_URL — иначе тест ходит в портал
+
+    async def fake_cache(data, *, filename="", mime_type="", default_kind=None):
+        return FakeCached(path="/tmp/hermes_cache/doc.pdf", media_type="application/pdf",
+                          kind="document", display_name="отчет.pdf")
+
+    monkeypatch.setattr(ym, "cache_media_bytes_async", fake_cache)
+    adapter._client = FakeClient([
+        FakeResponse(status=200, content=b"%PDF-1.7",
+                     headers={"content-type": "application/pdf"}),
+    ])
+    captured = []
+
+    async def fake_handle(event):
+        captured.append(event)
+
+    adapter.handle_message = fake_handle
+    await adapter._handle_update({
+        "update_id": 12,
+        "message_id": 9,
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1"},
+        "file": {"id": "file/doc", "name": "отчет.pdf", "size": 1024},
+    })
+
+    event = captured[0]
+    assert event.message_type is ym.MessageType.DOCUMENT
+    assert event.media_urls == ["/tmp/hermes_cache/doc.pdf"]
+    assert "отчет.pdf" in event.text
+
+
+@pytest.mark.asyncio
+async def test_failed_download_keeps_note_instead_of_dropping_message(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter._mark_connected = lambda *a, **kw: None
+    adapter.auth_url = ""  # боевой .env задаёт AUTH_URL — иначе тест ходит в портал
+    adapter._client = FakeClient([
+        FakeResponse({"ok": False, "code": "invalid_request"}, status=415),
+    ])
+    captured = []
+
+    async def fake_handle(event):
+        captured.append(event)
+
+    adapter.handle_message = fake_handle
+    await adapter._handle_update({
+        "update_id": 13,
+        "message_id": 10,
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1"},
+        "file": {"id": "file/doc", "name": "отчет.pdf", "size": 10},
+    })
+
+    event = captured[0]
+    assert event.media_urls == []
+    assert "отчет.pdf" in event.text and "не удалось скачать" in event.text
+
+
+@pytest.mark.asyncio
+async def test_oversized_attachment_is_not_downloaded_at_all(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter._mark_connected = lambda *a, **kw: None
+    adapter.auth_url = ""  # боевой .env задаёт AUTH_URL — иначе тест ходит в портал
+    adapter._client = FakeClient()  # ни одного вызова быть не должно
+    captured = []
+
+    async def fake_handle(event):
+        captured.append(event)
+
+    adapter.handle_message = fake_handle
+    await adapter._handle_update({
+        "update_id": 14,
+        "message_id": 11,
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1"},
+        "file": {"id": "file/big", "name": "dump.zip", "size": ym.MAX_ATTACHMENT_BYTES + 1},
+    })
+
+    event = captured[0]
+    assert adapter._client.calls == []
+    assert event.media_urls == []
+    assert "слишком большое" in event.text

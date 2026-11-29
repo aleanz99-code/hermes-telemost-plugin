@@ -23,6 +23,11 @@ Hermes has no built-in Yandex Messenger adapter, and the Bot API differs from Te
 - `sendImage` / `sendFile` carry **no caption** — the caption goes as a separate text message.
 - Text limit is 6000 chars; messages are split at 4000 to leave room for engine prefixes.
 - Core accepts a custom event `metadata` **only from WhatsApp** (`gateway/session_envelope.py::_native_metadata`); anything else is dropped with `Native admission refused: invalid_params (metadata)`. The adapter therefore sets `metadata=None` — see [CHANGELOG](CHANGELOG.md) 0.1.1.
+- Inbound media needs `POST /messages/getFile/` with a **JSON** body — form-encoded returns `415 invalid_request`. Images arrive as galleries of one photo in several sizes; the original is the variant without `?size=` in its `file_id`.
+
+## Inbound media
+
+Images and documents are downloaded and cached, then handed to the agent as files: `message_type` is `PHOTO` or `DOCUMENT`, paths land in `media_urls`, and the text carries a `[image 'photo.jpeg' saved at: …]` note. Limit — 25 MiB per attachment; above that the file is not fetched and the message keeps a note. Failed downloads also leave a note, never drop the message. Stickers are text-only (`[стикер]`) — the API exposes no body for them.
 
 ## Install
 

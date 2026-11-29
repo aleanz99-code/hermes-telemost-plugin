@@ -65,7 +65,7 @@ from gateway.platforms._shared import (
     get_scoped_secret as _get_scoped_secret,
     seed_extra_from_env as _seed_extra_from_env,
 )
-from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.base import BasePlatformAdapter, SendResult, cache_media_bytes_async
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import MessageDeduplicator
 
@@ -80,6 +80,8 @@ MAX_TEXT_LENGTH = 4000
 RETRY_BACKOFF = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
 HTTP_TIMEOUT = 30.0
 STATE_FILE = "yandex_messenger_offset.json"
+#: Крупнее этого вложение не качаем: сообщение всё равно доедет текстом с пометкой.
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 #: Тип чата Yandex → тип чата Hermes.
 _CHAT_TYPES = {"private": "dm", "group": "group", "channel": "channel"}
@@ -122,21 +124,17 @@ def _send_target(chat_id: str) -> dict[str, str]:
 
 
 def _update_text(update: dict) -> str:
-    """Текст сообщения + пометки о том, что вложение пришло, но не разобрано.
+    """Текст сообщения и пересланные сообщения — без описания вложений.
 
-    Молча терять картинку/файл нельзя: агент должен знать, что её прислали, иначе
-    он уверенно отвечает «ничего не вижу» даже когда вопрос был про скриншот.
+    Вложения качает адаптер и кладёт в ``media_urls`` с пометкой
+    ``CachedMedia.context_note()``: пометка «скачивание не поддерживается»
+    осталась бы в тексте и агент читал бы её вместо самого файла. Исключение —
+    стикер: у него нет тела, которое можно скачать, поэтому только пометка.
     """
     parts: list[str] = []
     text = (update.get("text") or "").strip()
     if text:
         parts.append(text)
-    if update.get("images"):
-        parts.append("[вложение: изображение — скачивание не поддерживается]")
-    file_info = update.get("file") or {}
-    if file_info:
-        name = file_info.get("name") or "файл"
-        parts.append(f"[вложение: {name} — скачивание не поддерживается]")
     if update.get("sticker"):
         parts.append("[стикер]")
     if update.get("forwarded_messages"):
@@ -147,6 +145,60 @@ def _update_text(update: dict) -> str:
         if quoted:
             parts.append("[пересланные сообщения]\n" + "\n".join(quoted))
     return "\n".join(part for part in parts if part).strip()
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _full_size_variant(gallery: Any) -> Optional[dict]:
+    """Полноразмерный вариант одного снимка из галереи.
+
+    В ``images`` приходит массив галерей, внутри — варианты одного снимка:
+    превью с ``?size=small|middle|middle-400`` в ``file_id`` и оригинал без
+    параметра, у которого есть ``name`` и ``size``. Берём оригинал; если его
+    нет — самый крупный по площади.
+    """
+    variants = [v for v in (gallery or []) if isinstance(v, dict) and v.get("file_id")]
+    if not variants:
+        return None
+    originals = [v for v in variants if "?size=" not in str(v["file_id"])]
+    pool = originals or variants
+    return max(
+        pool,
+        key=lambda v: (
+            _as_int(v.get("width")) * _as_int(v.get("height")),
+            _as_int(v.get("size")),
+        ),
+    )
+
+
+def _update_attachments(update: dict) -> list[dict[str, Any]]:
+    """Вложения обновления, готовые к скачиванию: ``file_id``, имя, вид, размер."""
+    attachments: list[dict[str, Any]] = []
+    for index, gallery in enumerate(update.get("images") or []):
+        variant = _full_size_variant(gallery if isinstance(gallery, list) else [gallery])
+        if not variant:
+            continue
+        attachments.append({
+            "file_id": str(variant["file_id"]),
+            "name": str(variant.get("name") or f"image-{index + 1}.jpg"),
+            "kind": "image",
+            "size": _as_int(variant.get("size")),
+        })
+    file_info = update.get("file") or {}
+    if file_info.get("id"):
+        attachments.append({
+            "file_id": str(file_info["id"]),
+            "name": str(file_info.get("name") or "file"),
+            "kind": "document",
+            "size": _as_int(file_info.get("size")),
+        })
+    return attachments
+
 
 
 class YandexMessengerAdapter(BasePlatformAdapter):
@@ -261,6 +313,88 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             description = data.get("description") or f"HTTP {resp.status_code}"
             raise YandexApiError(f"{path}: {description}", status=resp.status_code)
         return data
+
+    # ── входящие вложения ───────────────────────────────────────────────────
+
+    async def _fetch_file_bytes(self, file_id: str) -> tuple[bytes, str]:
+        """Байты вложения по ``file_id``.
+
+        Тело запроса — **JSON**: form-encoded API отбивает 415 ``invalid_request``
+        (проверено на живом боте). Успех — 200 и сырые байты с настоящим
+        ``content-type``, а не JSON-обёртка.
+        """
+        assert self._client is not None
+        resp = await self._client.post(
+            f"{self.api_url}/messages/getFile/",
+            json={"file_id": file_id},
+            headers=self._headers(),
+        )
+        if getattr(resp, "status_code", 0) != 200:
+            raise YandexApiError(
+                f"/messages/getFile/: HTTP {resp.status_code}",
+                status=int(getattr(resp, "status_code", 0) or 0),
+            )
+        data = bytes(getattr(resp, "content", b"") or b"")
+        if not data:
+            raise YandexApiError("/messages/getFile/: пустой ответ")
+        headers = getattr(resp, "headers", None) or {}
+        mime = str(headers.get("content-type") or "").split(";")[0].strip()
+        return data, mime or "application/octet-stream"
+
+    async def _collect_attachments(
+        self, attachments: list[dict[str, Any]]
+    ) -> tuple[list[str], list[str], list[str], Optional[str]]:
+        """Скачать вложения и разложить их в поля события.
+
+        Возвращает ``(media_urls, media_types, notes, first_kind)``. Молча
+        выброшенное вложение агенту неотличимо от «ничего не присылали», поэтому
+        каждый отказ попадает в ``notes`` и уходит в текст сообщения.
+        """
+        paths: list[str] = []
+        types: list[str] = []
+        notes: list[str] = []
+        first_kind: Optional[str] = None
+        for item in attachments:
+            name = item.get("name") or "вложение"
+            declared = _as_int(item.get("size"))
+            if declared > MAX_ATTACHMENT_BYTES:
+                logger.warning(
+                    "yandex_messenger: %s — %s байт, больше лимита %s",
+                    name, declared, MAX_ATTACHMENT_BYTES,
+                )
+                notes.append(f"[вложение: {name} — слишком большое, не скачано]")
+                continue
+            try:
+                data, mime = await self._fetch_file_bytes(str(item["file_id"]))
+            except Exception as exc:  # noqa: BLE001 — одно битое вложение не рвёт сообщение
+                logger.warning("yandex_messenger: вложение %s не скачано (%s)", name, exc)
+                notes.append(f"[вложение: {name} — не удалось скачать]")
+                continue
+            if len(data) > MAX_ATTACHMENT_BYTES:
+                logger.warning(
+                    "yandex_messenger: %s — %s байт после скачивания, больше лимита",
+                    name, len(data),
+                )
+                notes.append(f"[вложение: {name} — слишком большое, не сохранено]")
+                continue
+            try:
+                cached = await cache_media_bytes_async(
+                    data,
+                    filename=name,
+                    mime_type=mime,
+                    default_kind=str(item.get("kind") or "document"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("yandex_messenger: вложение %s не сохранено (%s)", name, exc)
+                cached = None
+            if cached is None:
+                notes.append(f"[вложение: {name} — не удалось сохранить]")
+                continue
+            paths.append(cached.path)
+            types.append(cached.media_type)
+            notes.append(cached.context_note())
+            first_kind = first_kind or cached.kind
+        return paths, types, notes, first_kind
 
     # ── жизненный цикл ──────────────────────────────────────────────────────
 
@@ -511,7 +645,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             return  # свои же сообщения бота и других роботов не отвечаем
 
         text = _update_text(update)
-        if not text:
+        attachments = _update_attachments(update)
+        if not text and not attachments:
             return
 
         chat = update.get("chat") or {}
@@ -562,6 +697,24 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             else:
                 role_authorized = True
 
+        # Вложения качаем после проверки доступа: отказанному пользователю
+        # скачивать файлы незачем.
+        media_urls: list[str] = []
+        media_types: list[str] = []
+        first_kind: Optional[str] = None
+        if attachments:
+            media_urls, media_types, attachment_notes, first_kind = await self._collect_attachments(
+                attachments
+            )
+            if attachment_notes:
+                text = "\n".join(
+                    part for part in (text, *attachment_notes) if part
+                ).strip()
+
+        message_type = MessageType.TEXT
+        if media_urls:
+            message_type = MessageType.PHOTO if first_kind == "image" else MessageType.DOCUMENT
+
         # build_source() — публичный шов базового класса: он же штампует профиль
         # под маршрутизацию, поэтому свой SessionSource собирать не нужно.
         source = self.build_source(
@@ -576,13 +729,16 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         )
         event = MessageEvent(
             text=text,
-            message_type=MessageType.TEXT,
+            message_type=message_type,
             user_id=sender.get("id"),
             user_name=user_name,
             source=source,
             raw_message=update,
             message_id=str(message_id) if message_id is not None else None,
             platform_update_id=int(update.get("update_id") or 0) or None,
+            media_urls=media_urls,
+            media_types=media_types,
+            media_text_inlined=[False] * len(media_urls),
             # metadata не передаём: ядро (gateway/session_envelope.py::_native_metadata)
             # пропускает произвольный metadata только от WhatsApp, для остальных платформ
             # событие отбрасывается с «Native admission refused: invalid_params (metadata)».

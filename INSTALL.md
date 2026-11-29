@@ -110,6 +110,9 @@ PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
 
 ## История версий
 
+- **0.2.0** — входящие вложения: картинки (`images`, полноразмерный вариант) и файлы (`file`)
+  качаются через `POST /messages/getFile/` с **JSON**-телом и складываются в `media_urls`
+  события; в текст идёт пометка с путём. Лимит 25 МБ, отказы не теряются — остаётся пометка.
 - **0.1.1** — убрана передача `metadata` в `MessageEvent` (ломала приём сообщений на ядре
   с закрытым контрактом метаданных). Тест `test_portal_user_allows_authorized_and_marks_source`
   проверяет `event.metadata is None`; авторизация — через `source.role_authorized`.
