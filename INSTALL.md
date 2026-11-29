@@ -115,6 +115,10 @@ PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
 
 ## История версий
 
+- **0.3.1** — фиксы по ревью: проверка доступа при нажатии кнопки (чужой не подтвердит
+  approval), плейсхолдер вместо пустого текста с клавиатурой, continuation-ids при нарезке,
+  параллельное скачивание вложений (до 3), таймаут `/chats/get/` 3 с, единый сборщик payload,
+  предупреждение при неверном boolean, кнопка «Текстом» в палитре.
 - **0.3.0** — long polling (`timeout=25`), голосовые как `VOICE` (STT), имена чатов из
   `/chats/get/`, правка (`edit_message`) и удаление (`delete_message`), кнопки
   `suggest_buttons` для approvals и clarify (нажатие — `bot_request`); голая `/commands` —

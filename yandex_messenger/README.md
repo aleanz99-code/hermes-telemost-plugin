@@ -89,3 +89,7 @@ PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
 ```bash
 hermes plugins validate ~/.hermes/plugins/yandex_messenger
 ```
+
+Пересланные сообщения (`forwarded_messages`) разбираются только на текст: вложенные в них
+картинки и файлы не скачиваются. Если это понадобится — `forwarded_messages[].file/images`
+можно прогнать тем же `_update_attachments`, но вызовется это отдельным изменением.

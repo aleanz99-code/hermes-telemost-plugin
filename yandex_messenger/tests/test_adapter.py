@@ -100,6 +100,10 @@ def make_adapter(tmp_home, token="At-test", extra=None):
     # В .env боевой машины уже задан BOT_SLUG — без сброса адаптер ходил бы за
     # runtime-конфигом в реестр и съедал заготовленные ответы заглушки.
     adapter.bot_slug = ""
+    # В .env боевой AUTH_URL: без сброса нажатие кнопки пойдёт в портал.
+    # Явно заданный auth_url (портальные тесты) не трогаем.
+    if not (extra or {}).get("auth_url"):
+        adapter.auth_url = ""
     # Имена чатов: в тестах не ходим в /chats/get/, иначе заглушка съедает
     # заранее заготовленные ответы. Отдельный тест сбрасывает это поле.
     adapter._chat_list_at = time.monotonic()
@@ -871,9 +875,10 @@ async def test_command_palette_sends_rows_and_pins(tmp_path):
     keyboard = sent["suggest_buttons"]
     assert keyboard["layout"] == "true"
     assert keyboard["persist"] is True
-    assert len(keyboard["buttons"]) == 2
+    assert len(keyboard["buttons"]) == 3
     flat = [button["title"] for row in keyboard["buttons"] for button in row]
     assert flat == [label for label, _ in ym.COMMAND_PALETTE]
+    assert flat[-1] == "Текстом"
     assert keyboard["buttons"][0][0]["directives"][0] == {"type": "send_message", "text": "/status"}
     # Второй вызов — закрепление.
     assert adapter._client.calls[1]["url"].endswith("/messages/pin/")
@@ -911,3 +916,94 @@ async def test_bare_commands_shows_palette_and_other_args_pass_through(tmp_path)
         "text": "/commands 2",
     })
     assert len(captured) == 1 and captured[0].text == "/commands 2"
+
+
+# ── правки по ревью ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_button_press_does_not_resolve_approval(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    seen = []
+
+    async def deny(sender, chat_type, chat_id=""):
+        return False
+
+    adapter._sender_allowed = deny
+
+    import tools.approval as approval_mod
+    monkeypatch.setattr(
+        approval_mod, "resolve_gateway_approval",
+        lambda *a, **kw: seen.append(a) or 1, raising=False,
+    )
+    await adapter._handle_update({
+        "update_id": 51,
+        "bot_request": {"server_action": {"name": "approval", "payload": {
+            "session_key": "sk", "request_id": "req-1", "choice": "once"}}},
+        "chat": {"id": "chat-1", "type": "group"},
+        "from": {"id": "stranger"},
+    })
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_empty_text_with_buttons_uses_placeholder(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    result = await adapter.send_buttons("chat-1", "", [{"title": "x", "directives": []}])
+    assert result.success is True
+    sent = adapter._client.calls[0]["json"]
+    assert sent["text"] == "…"  # API требует непустой текст
+
+
+@pytest.mark.asyncio
+async def test_send_buttons_reports_continuation_ids(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient([{"ok": True, "message_id": 801},
+                                  {"ok": True, "message_id": 802}])
+    result = await adapter.send_buttons("chat-1", "x" * 4500, [{"title": "x", "directives": []}])
+    assert result.message_id == "802"
+    assert result.continuation_message_ids == ("801",)
+
+
+@pytest.mark.asyncio
+async def test_attachments_are_downloaded_in_order(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    order = []
+
+    async def fake_cache(data, *, filename="", mime_type="", default_kind=None):
+        order.append(filename)
+        return FakeCached(path=f"/tmp/{filename}", media_type=mime_type or "text/plain",
+                          kind=default_kind or "document", display_name=filename)
+
+    monkeypatch.setattr(ym, "cache_media_bytes_async", fake_cache)
+
+    async def fetch(file_id):
+        return file_id.encode(), "text/plain"
+
+    adapter._fetch_file_bytes = fetch
+    paths, types, notes, first_kind = await adapter._collect_attachments([
+        {"file_id": "a", "name": "a.txt", "kind": "document", "size": 3},
+        {"file_id": "b", "name": "b.txt", "kind": "document", "size": 3},
+        {"file_id": "c", "name": "c.txt", "kind": "document", "size": 3},
+    ])
+    assert paths == ["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt"]
+    assert sorted(order) == ["a.txt", "b.txt", "c.txt"]
+    assert first_kind == "document"
+
+
+@pytest.mark.asyncio
+async def test_chat_title_lookup_is_bounded(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._chat_list_at = 0.0
+    calls = []
+
+    async def slow_get(path, params=None):
+        calls.append(path)
+        raise asyncio.TimeoutError
+
+    adapter._api_get = slow_get
+    started = time.monotonic()
+    await adapter._ensure_chat_title("chat-1", "group")
+    assert time.monotonic() - started < ym.CHAT_LIST_TIMEOUT + 1
+    assert adapter._chat_meta["chat-1"]["name"] == "chat-1"

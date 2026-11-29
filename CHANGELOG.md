@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.1 — 2026-11-29
+
+Fixes from the self-review:
+
+- **Security**: a button press (`bot_request`) is now authorized before it can resolve an
+  approval or a clarify — the same check as for messages (portal / allowlist, fail-closed).
+  Previously any member of a group chat could press "Approve" for the owner.
+- Empty text with a keyboard no longer sends `text=""` (the API answers 400
+  `[text: size must be between 1 and 6000]`); a placeholder is used.
+- `send_buttons()` reports `continuation_message_ids`, so long texts split into chunks stay
+  editable/deletable as a whole.
+- Attachments download in parallel (max 3), preserving order — a 10-photo gallery is no longer
+  10 sequential round-trips.
+- `/chats/get/` in the inbound path is bounded to 3 s (was 10 s) — a slow chat list no longer
+  delays the first message from a new chat.
+- `sendText` payloads are built in one helper (`_text_payload`) instead of three copies.
+- Boolean env options warn once on an unrecognised value instead of silently turning false.
+- Palette gained a "Текстом" button (`/commands 1`) — the full text list stays reachable.
+- 47 tests (was 42).
+
 ## 0.3.0 — 2026-11-29
 
 - **Long polling** (`timeout[1..25]`, default 25): instant delivery instead of a 2 s polling
