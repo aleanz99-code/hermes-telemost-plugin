@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2 — 2026-11-29
+
+- Documentation and metadata neutralised for public release: no references to internal
+  infrastructure or product names, license holder simplified, test fixture email moved to
+  `example.org`.
+- INSTALL: the polling section no longer claims long polling is unsupported, and the restart
+  note no longer prescribes one specific supervisor.
+
 ## 0.4.1 — 2026-11-29
 
 Review fixes for 0.4.0:

@@ -673,7 +673,7 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             await asyncio.sleep(120.0)
 
     async def _portal_user(self, guid: str) -> Optional[dict]:
-        """Кто это в внешнем портале по guid Мессенджера (None — не привязан).
+        """Кто это во внешнем портале по guid Мессенджера (None — не привязан).
 
         Кэш 60 с: человек пишет серию сообщений, а ходить в auth-service на
         каждое — лишний круг. Отзыв доступа укладывается в минуту.

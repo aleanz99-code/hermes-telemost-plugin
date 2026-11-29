@@ -17,7 +17,7 @@
 - `httpx` — уже в зависимостях Hermes, ставить ничего не нужно.
 - Бот в Яндекс 360 для бизнеса: Мессенджер → **Боты** → создать → получить
   OAuth-токен. Бота добавить в чаты, где он должен отвечать.
-- Никакой auth-service и внешнего портала не требуется: без
+- Никакой внешний auth-service и портал не требуется: без
   `YANDEX_MESSENGER_AUTH_URL` доступ считается по allowlist из env.
 
 ## Установка
@@ -62,12 +62,12 @@ YANDEX_MESSENGER_LONG_POLL_TIMEOUT=25
 YANDEX_MESSENGER_AUDIO_AS_VOICE=true          # audio/* → VOICE, включает STT
 YANDEX_MESSENGER_COMMAND_PALETTE=true         # голая /commands → кнопки
 YANDEX_MESSENGER_PALETTE_PIN=true             # закреплять палитру
-YANDEX_MESSENGER_AUTH_URL=                    # доступ через внешний портал
-YANDEX_MESSENGER_BOT_SLUG=                    # токен из реестра ботов
+YANDEX_MESSENGER_AUTH_URL=                    # внешний портал: доступ по учётке
+YANDEX_MESSENGER_BOT_SLUG=                    # внешний портал: токен из реестра ботов
 YANDEX_MESSENGER_AUTH_SERVICE_TOKEN=
 ```
 
-Три последние строки — только для внешнего портала (реестр ботов и auth-service).
+Три последние строки нужны только при подключении внешнего портала (реестр ботов и auth-service).
 В чужом инстансе их не заполнять: адаптер пойдёт по env-токену и allowlist.
 
 Где взять UUID для allowlist: `curl -s -G -H "Authorization: OAuth $TOKEN"
@@ -101,7 +101,8 @@ PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
   молча пропустит накопленные сообщения.
 - Webhook и polling несовместимы: если у бота задан `webhook_url`, `getUpdates`
   ничего не отдаёт — в логе будет предупреждение.
-- Long-poll нет, есть фиксированная пауза (`POLL_INTERVAL`, 2 с) и backoff.
+- Приём: long polling (`getUpdates` с `timeout`, по умолчанию 25 с); фиксированный
+  интервал (`POLL_INTERVAL`) и backoff остаются как запасной режим.
 - Один адресат на отправку: `chat_id` | `user_id` | `login`.
 - Токен подхватывается только при старте шлюза — правка `.env` требует
   `hermes gateway restart` (под systemd — `systemctl --user reload hermes-gateway`,
