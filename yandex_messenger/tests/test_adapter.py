@@ -12,6 +12,7 @@ import asyncio
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,6 +100,9 @@ def make_adapter(tmp_home, token="At-test", extra=None):
     # В .env боевой машины уже задан BOT_SLUG — без сброса адаптер ходил бы за
     # runtime-конфигом в реестр и съедал заготовленные ответы заглушки.
     adapter.bot_slug = ""
+    # Имена чатов: в тестах не ходим в /chats/get/, иначе заглушка съедает
+    # заранее заготовленные ответы. Отдельный тест сбрасывает это поле.
+    adapter._chat_list_at = time.monotonic()
     adapter._client = FakeClient()
     return adapter
 
@@ -650,3 +654,260 @@ async def test_oversized_attachment_is_not_downloaded_at_all(tmp_path, monkeypat
     assert adapter._client.calls == []
     assert event.media_urls == []
     assert "слишком большое" in event.text
+
+
+# ── long polling, имена чатов, правка/удаление, голосовые ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_get_updates_uses_long_polling_timeout(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient([{"ok": True, "updates": []}])
+    await adapter._fetch_updates()
+    assert adapter._client.calls[0]["params"]["timeout"] == 25
+
+    off = make_adapter(tmp_path, extra={"long_poll": "false"})
+    off._client = FakeClient([{"ok": True, "updates": []}])
+    await off._fetch_updates()
+    assert "timeout" not in off._client.calls[0]["params"]
+
+
+@pytest.mark.asyncio
+async def test_chat_title_comes_from_chat_list(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._chat_list_at = 0.0  # TTL истёк — список надо перечитать
+    adapter._mark_connected = lambda *a, **kw: None
+    adapter._client = FakeClient([
+        {"ok": True, "data": [
+            {"type": "group", "id": "chat-1", "title": "Рабочий чат", "description": ""},
+        ]},
+    ])
+    captured = []
+
+    async def fake_handle(event):
+        captured.append(event)
+
+    adapter.handle_message = fake_handle
+    await adapter._handle_update({
+        "update_id": 21,
+        "message_id": 5,
+        "chat": {"id": "chat-1", "type": "group"},
+        "from": {"id": "uuid-1", "display_name": "Иван"},
+        "text": "привет",
+    })
+
+    assert captured[0].source.chat_name == "Рабочий чат"
+    assert adapter._chat_meta["chat-1"]["type"] == "group"
+
+
+@pytest.mark.asyncio
+async def test_edit_message_posts_send_text_with_message_id(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    result = await adapter.edit_message("chat-1", "777", "готово")
+    assert result.success is True
+    call = adapter._client.calls[0]
+    assert call["url"].endswith("/messages/sendText/")
+    assert call["json"]["message_id"] == 777
+    assert call["json"]["text"] == "готово"
+
+
+@pytest.mark.asyncio
+async def test_delete_message_posts_delete(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    assert await adapter.delete_message("chat-1", "778") is True
+    assert adapter._client.calls[0]["url"].endswith("/messages/delete/")
+    assert adapter._client.calls[0]["json"]["message_id"] == 778
+
+
+@pytest.mark.asyncio
+async def test_audio_attachment_becomes_voice(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter.auth_url = ""
+    adapter._mark_connected = lambda *a, **kw: None
+
+    async def fake_cache(data, *, filename="", mime_type="", default_kind=None):
+        return FakeCached(path="/tmp/hermes_cache/voice.ogg", media_type="audio/ogg",
+                          kind="audio", display_name="voice.ogg")
+
+    monkeypatch.setattr(ym, "cache_media_bytes_async", fake_cache)
+    adapter._client = FakeClient([
+        FakeResponse(status=200, content=b"OggS", headers={"content-type": "audio/ogg"}),
+    ])
+    captured = []
+
+    async def fake_handle(event):
+        captured.append(event)
+
+    adapter.handle_message = fake_handle
+    await adapter._handle_update({
+        "update_id": 22,
+        "message_id": 6,
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1"},
+        "file": {"id": "file/voice", "name": "voice.ogg", "size": 100},
+    })
+
+    assert captured[0].message_type is ym.MessageType.VOICE
+    assert captured[0].media_types == ["audio/ogg"]
+
+
+# ── кнопки: отправка, подтверждения, clarify, нажатия ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_send_buttons_puts_keyboard_on_last_chunk(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    buttons = [{"title": "/status", "directives": [{"type": "send_message", "text": "/status"}]}]
+    await adapter.send_buttons("chat-1", "x" * 9000, buttons)
+    calls = adapter._client.calls
+    assert len(calls) > 1
+    assert "suggest_buttons" not in calls[0]["json"]
+    assert calls[-1]["json"]["suggest_buttons"]["buttons"][0]["title"] == "/status"
+    assert calls[-1]["json"]["suggest_buttons"]["layout"] == "false"
+
+
+@pytest.mark.asyncio
+async def test_approval_prompt_renders_server_action_buttons(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    prompt = SimpleNamespace(
+        chat_id="chat-1",
+        session_key="agent:main:yandex:dm",
+        text="Выполнить rm -rf?",
+        actions=[("Разрешить", "once", "primary"), ("Запретить", "deny", "danger")],
+        command="rm -rf /tmp/x",
+        description="",
+        smart_denied=False,
+        request_id="req-1",
+        metadata=None,
+    )
+    await adapter._send_exec_approval_prompt(prompt)
+    sent = adapter._client.calls[0]["json"]
+    buttons = sent["suggest_buttons"]["buttons"]
+    assert [b["title"] for b in buttons] == ["Разрешить", "Запретить"]
+    directive = buttons[1]["directives"][0]
+    assert directive["type"] == "server_action"
+    assert directive["name"] == "approval"
+    assert directive["payload"] == {
+        "session_key": "agent:main:yandex:dm", "request_id": "req-1", "choice": "deny",
+    }
+
+
+@pytest.mark.asyncio
+async def test_clarify_renders_choice_buttons_and_other(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    await adapter.send_clarify(
+        chat_id="chat-1", question="Публичный или приватный?",
+        choices=["Public", "Private"], clarify_id="cl-1", session_key="agent:main:yandex:dm",
+    )
+    buttons = adapter._client.calls[0]["json"]["suggest_buttons"]["buttons"]
+    assert [b["title"] for b in buttons] == ["Public", "Private", "Другое"]
+    assert buttons[0]["directives"][0]["payload"] == {"clarify_id": "cl-1", "response": "Public"}
+    assert buttons[-1]["directives"][0]["name"] == "clarify_other"
+
+
+@pytest.mark.asyncio
+async def test_bot_request_resolves_approval(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    seen = []
+
+    import tools.approval as approval_mod
+    monkeypatch.setattr(
+        approval_mod, "resolve_gateway_approval",
+        lambda session_key, choice, request_id=None: seen.append((session_key, choice, request_id)) or 1,
+        raising=False,
+    )
+    await adapter._handle_update({
+        "update_id": 31,
+        "bot_request": {
+            "server_action": {
+                "name": "approval",
+                "payload": {"session_key": "sk", "request_id": "req-9", "choice": "once"},
+            },
+        },
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1"},
+    })
+    assert seen == [("sk", "once", "req-9")]
+
+
+@pytest.mark.asyncio
+async def test_bot_request_resolves_clarify(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    seen = []
+
+    import tools.clarify_gateway as clarify_mod
+    monkeypatch.setattr(
+        clarify_mod, "resolve_gateway_clarify",
+        lambda clarify_id, response: seen.append((clarify_id, response)) or True,
+        raising=False,
+    )
+    await adapter._handle_update({
+        "update_id": 32,
+        "bot_request": {
+            "server_action": {"name": "clarify", "payload": {"clarify_id": "cl-7", "response": "Public"}},
+        },
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1"},
+    })
+    assert seen == [("cl-7", "Public")]
+
+
+# ── палитра команд ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_command_palette_sends_rows_and_pins(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient([{"ok": True, "message_id": 555}])
+    result = await adapter.send_command_palette("chat-1", chat_type="group")
+
+    assert result.success is True and result.message_id == "555"
+    sent = adapter._client.calls[0]["json"]
+    keyboard = sent["suggest_buttons"]
+    assert keyboard["layout"] == "true"
+    assert keyboard["persist"] is True
+    assert len(keyboard["buttons"]) == 2
+    flat = [button["title"] for row in keyboard["buttons"] for button in row]
+    assert flat == [label for label, _ in ym.COMMAND_PALETTE]
+    assert keyboard["buttons"][0][0]["directives"][0] == {"type": "send_message", "text": "/status"}
+    # Второй вызов — закрепление.
+    assert adapter._client.calls[1]["url"].endswith("/messages/pin/")
+    assert adapter._client.calls[1]["json"]["message_id"] == 555
+
+
+@pytest.mark.asyncio
+async def test_bare_commands_shows_palette_and_other_args_pass_through(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter.auth_url = ""
+    adapter._mark_connected = lambda *a, **kw: None
+    adapter._client = FakeClient([{"ok": True, "message_id": 900}])
+    captured = []
+
+    async def fake_handle(event):
+        captured.append(event)
+
+    adapter.handle_message = fake_handle
+
+    await adapter._handle_update({
+        "update_id": 41,
+        "message_id": 1,
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1", "display_name": "Иван"},
+        "text": "/commands",
+    })
+    assert captured == []  # палитра ушла, агенту ничего не передали
+    assert adapter._client.calls[0]["json"]["suggest_buttons"]["persist"] is True
+
+    await adapter._handle_update({
+        "update_id": 42,
+        "message_id": 2,
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "uuid-1", "display_name": "Иван"},
+        "text": "/commands 2",
+    })
+    assert len(captured) == 1 and captured[0].text == "/commands 2"

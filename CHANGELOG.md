@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 — 2026-11-29
+
+- **Long polling** (`timeout[1..25]`, default 25): instant delivery instead of a 2 s polling
+  interval; `YANDEX_MESSENGER_LONG_POLL=false` restores the old busy-poll. The client timeout is
+  raised above the server hold so a long poll is not cut off.
+- **Voice messages**: `audio/*` attachments become `MessageType.VOICE` (STT now runs);
+  `YANDEX_MESSENGER_AUDIO_AS_VOICE=false` keeps them as plain audio files.
+- **Chat titles**: names/types come from `GET /chats/get/` (10 min cache) instead of the raw
+  `chat_id`, so sessions get readable titles.
+- **Edit/delete**: `edit_message()` (sendText with `message_id`) and `delete_message()`
+  (`/messages/delete/`).
+- **Buttons**: `send_buttons()`, approval prompts and single-choice `clarify` render native
+  `suggest_buttons`; presses arrive as `bot_request` (`server_action`) and resolve through
+  `tools.approval` / `tools.clarify_gateway`. Multi-select clarify keeps the text fallback.
+- **Command palette**: bare `/commands` becomes a pinned keyboard (Статус / Новая сессия /
+  Модель / Сессии / Стоп / Все команды); presses send the command text as the user, so the core
+  gateway handles them. `/commands <page>` passes through. Disable with
+  `YANDEX_MESSENGER_COMMAND_PALETTE=false` / `YANDEX_MESSENGER_PALETTE_PIN=false`.
+- 42 tests (was 30).
+
 ## 0.2.0 — 2026-11-29
 
 - **Inbound attachments.** Images (`images` galleries — the full-size variant is chosen over

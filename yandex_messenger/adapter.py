@@ -49,6 +49,7 @@ import logging
 import mimetypes
 import os
 import socket
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -80,6 +81,21 @@ MAX_TEXT_LENGTH = 4000
 RETRY_BACKOFF = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
 HTTP_TIMEOUT = 30.0
 STATE_FILE = "yandex_messenger_offset.json"
+#: Long polling: сервер держит ответ до 25 с, если новых обновлений нет.
+DEFAULT_LONG_POLL_TIMEOUT = 25.0
+#: Как часто перечитываем список чатов (имена/типы) — он меняется редко.
+CHAT_LIST_TTL = 600.0
+
+#: Палитра команд: (подпись на кнопке, что отправить в чат от имени пользователя).
+#: Нажатие приходит обычным сообщением, поэтому командовать может штатный шлюз.
+COMMAND_PALETTE: tuple[tuple[str, str], ...] = (
+    ("Статус", "/status"),
+    ("Новая сессия", "/new"),
+    ("Модель", "/model"),
+    ("Сессии", "/sessions"),
+    ("Стоп", "/stop"),
+    ("Все команды", "/help"),
+)
 #: Крупнее этого вложение не качаем: сообщение всё равно доедет текстом с пометкой.
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
@@ -219,6 +235,32 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         except (TypeError, ValueError):
             self.poll_interval = DEFAULT_POLL_INTERVAL
 
+        # Long polling: сервер сам ждёт обновление до 25 с. Без него цикл
+        # молотил getUpdates каждые poll_interval секунд впустую.
+        raw_long_poll = _extra_or_secret(extra, "long_poll", "YANDEX_MESSENGER_LONG_POLL")
+        self.long_poll = _truthy(raw_long_poll) if raw_long_poll not in (None, "") else True
+        raw_lp_timeout = _extra_or_secret(
+            extra, "long_poll_timeout", "YANDEX_MESSENGER_LONG_POLL_TIMEOUT"
+        )
+        try:
+            self.long_poll_timeout = (
+                min(DEFAULT_LONG_POLL_TIMEOUT, max(1.0, float(raw_lp_timeout)))
+                if raw_lp_timeout not in (None, "")
+                else DEFAULT_LONG_POLL_TIMEOUT
+            )
+        except (TypeError, ValueError):
+            self.long_poll_timeout = DEFAULT_LONG_POLL_TIMEOUT
+
+        # Голосовые приходят обычным файлом с audio/*: без этого STT не включается.
+        raw_audio = _extra_or_secret(extra, "audio_as_voice", "YANDEX_MESSENGER_AUDIO_AS_VOICE")
+        self.audio_as_voice = _truthy(raw_audio) if raw_audio not in (None, "") else True
+
+        # Закреплённая палитра команд: голая /commands превращается в кнопки.
+        raw_palette = _extra_or_secret(extra, "command_palette", "YANDEX_MESSENGER_COMMAND_PALETTE")
+        self.command_palette = _truthy(raw_palette) if raw_palette not in (None, "") else True
+        raw_pin = _extra_or_secret(extra, "palette_pin", "YANDEX_MESSENGER_PALETTE_PIN")
+        self.palette_pin = _truthy(raw_pin) if raw_pin not in (None, "") else True
+
         # Внешний портал: кто из Мессенджера имеет доступ к агенту.
         self.auth_url = str(
             _extra_or_secret(extra, "auth_url", "YANDEX_MESSENGER_AUTH_URL") or ""
@@ -247,6 +289,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         self._state_path = get_hermes_home() / STATE_FILE
         self._offset = self._load_offset()
         self._chat_meta: dict[str, dict[str, str]] = {}
+        #: когда последний раз тянули /chats/get/ (имена чатов меняются редко)
+        self._chat_list_at: float = 0.0
         self.bot_login: Optional[str] = None
         self.bot_id: Optional[str] = None
 
@@ -403,7 +447,9 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             logger.error("yandex_messenger: httpx не установлен")
             return False
         # Клиент нужен уже для запроса runtime-конфига: создаём один раз.
-        self._client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+        self._client = httpx.AsyncClient(
+            timeout=max(HTTP_TIMEOUT, self.long_poll_timeout + 10.0)
+        )
         if self.bot_slug:
             try:
                 await self._load_runtime()
@@ -495,7 +541,9 @@ class YandexMessengerAdapter(BasePlatformAdapter):
 
             backoff_index = 0
             if not updates:
-                await asyncio.sleep(self.poll_interval)
+                # Long polling уже выждал на сервере; мгновенный пустой ответ
+                # (сервер вправе вернуться раньше) не должен крутить цикл вхолостую.
+                await asyncio.sleep(1.0 if self.long_poll else self.poll_interval)
                 continue
 
             for update in updates:
@@ -507,9 +555,10 @@ class YandexMessengerAdapter(BasePlatformAdapter):
                     self._advance(update)
 
     async def _fetch_updates(self) -> list[dict]:
-        data = await self._api_get(
-            "/messages/getUpdates", {"limit": DEFAULT_LIMIT, "offset": self._offset}
-        )
+        params: dict[str, Any] = {"limit": DEFAULT_LIMIT, "offset": self._offset}
+        if self.long_poll and self.long_poll_timeout > 0:
+            params["timeout"] = int(self.long_poll_timeout)
+        data = await self._api_get("/messages/getUpdates", params)
         updates = data.get("updates") or []
         return [u for u in updates if isinstance(u, dict)]
 
@@ -634,10 +683,230 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         except Exception:  # noqa: BLE001 — отказ не должен ронять цикл
             logger.debug("yandex_messenger: не удалось отправить отказ", exc_info=True)
 
+    async def _handle_bot_request(self, update: dict) -> None:
+        """Кнопки с ``server_action``: молчаливое нажатие без сообщения в чате.
+
+        Имена действий наши: ``approval`` (подтверждение команды) и
+        ``clarify`` (ответ на вопрос агента). Незнакомое — в лог и мимо.
+        """
+        request = update.get("bot_request") or {}
+        action = request.get("server_action") or {}
+        if not isinstance(action, dict):
+            return
+        name = str(action.get("name") or "")
+        payload = action.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        if name == "approval":
+            try:
+                from tools.approval import resolve_gateway_approval
+
+                resolved = resolve_gateway_approval(
+                    str(payload.get("session_key") or ""),
+                    str(payload.get("choice") or ""),
+                    request_id=payload.get("request_id") or None,
+                )
+                logger.info("yandex_messenger: approval по кнопке — разрешено %s", resolved)
+            except Exception:  # noqa: BLE001
+                logger.warning("yandex_messenger: не удалось разрешить approval", exc_info=True)
+        elif name == "clarify":
+            try:
+                from tools.clarify_gateway import resolve_gateway_clarify
+
+                resolve_gateway_clarify(str(payload.get("clarify_id") or ""), str(payload.get("response") or ""))
+            except Exception:  # noqa: BLE001
+                logger.warning("yandex_messenger: не удалось разрешить clarify", exc_info=True)
+        elif name == "clarify_other":
+            try:
+                from tools.clarify_gateway import mark_awaiting_text
+
+                mark_awaiting_text(str(payload.get("clarify_id") or ""))
+            except Exception:  # noqa: BLE001
+                logger.warning("yandex_messenger: не удалось перевести clarify в текст", exc_info=True)
+        else:
+            logger.debug("yandex_messenger: неизвестное действие кнопки %r", name)
+
+    async def send_buttons(
+        self, chat_id: str, text: str, buttons: list[dict[str, Any]]
+    ) -> SendResult:
+        """Сообщение с кнопками. Элемент кнопки: ``{"title": str, "directives": [...]}``."""
+        if self._client is None:
+            return SendResult(success=False, error="Not connected", retryable=True)
+        chunks = _split_text(text)
+        if not chunks:
+            chunks = [""]
+        sent_ids: list[str] = []
+        try:
+            for index, chunk in enumerate(chunks):
+                payload: dict[str, Any] = {
+                    **_send_target(chat_id),
+                    "text": chunk,
+                    "payload_id": uuid.uuid4().hex,
+                }
+                if index == len(chunks) - 1 and buttons:
+                    payload["suggest_buttons"] = {"layout": "false", "buttons": buttons}
+                data = await self._api_post("/messages/sendText/", payload)
+                sent_ids.append(str(data.get("message_id")))
+        except YandexApiError as exc:
+            return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
+        except Exception as exc:  # noqa: BLE001
+            return SendResult(success=False, error=str(exc), retryable=True)
+        return SendResult(success=True, message_id=sent_ids[-1] if sent_ids else None)
+
+    async def send_command_palette(self, chat_id: str, *, chat_type: str = "dm") -> SendResult:
+        """Закреплённое сообщение с кнопками команд.
+
+        Кнопки ``send_message``: нажатие отправляет текст команды от имени
+        пользователя, поэтому никакого своего диспетчера не нужно — команду
+        обрабатывает штатный шлюз. ``persist`` держит клавиатуру, пока в чате
+        есть новые сообщения.
+        """
+        if self._client is None:
+            return SendResult(success=False, error="Not connected", retryable=True)
+        buttons = [
+            {
+                "title": label,
+                "directives": [{"type": "send_message", "text": command}],
+            }
+            for label, command in COMMAND_PALETTE
+        ]
+        payload: dict[str, Any] = {
+            **_send_target(chat_id),
+            "text": "Управление агентом. Кнопки остаются в чате — можно нажимать в любой момент.",
+            "payload_id": uuid.uuid4().hex,
+            "suggest_buttons": {"layout": "true", "persist": True, "buttons": [buttons[:3], buttons[3:]]},
+        }
+        try:
+            data = await self._api_post("/messages/sendText/", payload)
+        except YandexApiError as exc:
+            return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
+        except Exception as exc:  # noqa: BLE001
+            return SendResult(success=False, error=str(exc), retryable=True)
+
+        message_id = data.get("message_id")
+        if self.palette_pin and message_id:
+            await self._pin_message(chat_id, message_id, chat_type=chat_type)
+        return SendResult(success=True, message_id=str(message_id) if message_id else None)
+
+    async def _pin_message(self, chat_id: str, message_id: Any, *, chat_type: str = "dm") -> bool:
+        """Закрепить палитру. В приватном чате бот может этого не уметь —
+        тогда палитра просто остаётся обычным сообщением."""
+        if self._client is None:
+            return False
+        try:
+            await self._api_post(
+                "/messages/pin/",
+                {**_send_target(chat_id), "message_id": int(message_id)},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 — закрепление не критично
+            logger.info("yandex_messenger: закрепить палитру не удалось (%s)", exc)
+            return False
+
+    async def _send_exec_approval_prompt(self, prompt: Any) -> SendResult:
+        """Кнопки подтверждения: нажатие уходит как server_action в bot_request."""
+        buttons = [
+            {
+                "title": str(label),
+                "directives": [{
+                    "type": "server_action",
+                    "name": "approval",
+                    "payload": {
+                        "session_key": prompt.session_key,
+                        "request_id": prompt.request_id,
+                        "choice": choice,
+                    },
+                }],
+            }
+            for label, choice, _style in prompt.actions
+        ]
+        return await self.send_buttons(prompt.chat_id, prompt.text, buttons)
+
+    async def send_clarify(
+        self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
+        session_key: str, metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Вопрос агента с вариантами — кнопками, свободный ответ — текстом."""
+        if not choices:
+            return await self.send(chat_id=chat_id, content=question, metadata=metadata)
+        multi = False
+        try:
+            from tools.clarify_gateway import get_pending
+
+            multi = bool(getattr(get_pending(clarify_id), "multi_select", False))
+        except Exception:  # noqa: BLE001 — нет состояния, значит обычный выбор
+            multi = False
+        if multi:
+            # Мультивыбор кнопками не выразить: пусть работает текстовый фолбэк.
+            return await super().send_clarify(
+                chat_id=chat_id, question=question, choices=choices,
+                clarify_id=clarify_id, session_key=session_key, metadata=metadata,
+            )
+        lines = [question, ""]
+        lines += [f"{index}. {choice}" for index, choice in enumerate(choices, start=1)]
+        lines += ["", "Выбери кнопку ниже или ответь текстом."]
+        buttons = [
+            {
+                "title": str(choice)[:64],
+                "directives": [{
+                    "type": "server_action",
+                    "name": "clarify",
+                    "payload": {"clarify_id": clarify_id, "response": str(choice)},
+                }],
+            }
+            for choice in choices
+        ][:6]
+        buttons.append({
+            "title": "Другое",
+            "directives": [{
+                "type": "server_action",
+                "name": "clarify_other",
+                "payload": {"clarify_id": clarify_id},
+            }],
+        })
+        return await self.send_buttons(chat_id, "\n".join(lines), buttons)
+
+    async def _ensure_chat_title(self, chat_id: str, chat_type: str) -> None:
+        """Имя чата из ``/chats/get/`` — иначе в сессиях и заголовках был chat_id.
+
+        Список тянем не чаще CHAT_LIST_TTL: он меняется редко, а вызов идёт из
+        горячего пути входящего сообщения.
+        """
+        known = self._chat_meta.get(chat_id) or {}
+        if known.get("name") and known["name"] != chat_id:
+            return
+        if time.monotonic() - self._chat_list_at < CHAT_LIST_TTL:
+            self._chat_meta.setdefault(chat_id, {"type": chat_type, "name": chat_id})
+            return
+        self._chat_list_at = time.monotonic()
+        try:
+            data = await asyncio.wait_for(
+                self._api_get("/chats/get/", {"limit": 1000}), timeout=10.0
+            )
+        except Exception as exc:  # noqa: BLE001 — имя чата не повод терять сообщение
+            logger.debug("yandex_messenger: список чатов недоступен (%s)", exc)
+            self._chat_meta.setdefault(chat_id, {"type": chat_type, "name": chat_id})
+            return
+        for item in data.get("data") or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            cid = str(item["id"])
+            self._chat_meta[cid] = {
+                "type": _CHAT_TYPES.get(str(item.get("type") or ""), "group"),
+                "name": str(item.get("title") or cid),
+            }
+        self._chat_meta.setdefault(chat_id, {"type": chat_type, "name": chat_id})
+
     async def _handle_update(self, update: dict) -> None:
         # Реакции и изменения состава чата приходят только при включённых
         # флагах бота и агенту сейчас не нужны.
         if update.get("reaction") or update.get("chat_members_update"):
+            return
+
+        # Нажатие кнопки с директивой server_action: сообщения в чате нет,
+        # приходит только bot_request — его надо развести на действия Hermes.
+        if update.get("bot_request"):
+            await self._handle_bot_request(update)
             return
 
         sender = update.get("from") or {}
@@ -661,7 +930,7 @@ class YandexMessengerAdapter(BasePlatformAdapter):
 
         chat_type = _CHAT_TYPES.get(str(chat.get("type") or ""), "group")
         user_name = sender.get("display_name") or sender.get("login") or None
-        self._chat_meta[chat_id] = {"type": chat_type, "name": chat_id}
+        await self._ensure_chat_title(chat_id, chat_type)
 
         # Доступ через внешний портал (если настроен): одна учётка — одни права.
         role_authorized = False
@@ -697,6 +966,12 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             else:
                 role_authorized = True
 
+        # Палитра команд: голая /commands → кнопки вместо простыни текста.
+        # С аргументами (например, /commands 2) отдаём штатному шлюзу.
+        if self.command_palette and text.strip() == "/commands":
+            await self.send_command_palette(chat_id, chat_type=chat_type)
+            return
+
         # Вложения качаем после проверки доступа: отказанному пользователю
         # скачивать файлы незачем.
         media_urls: list[str] = []
@@ -711,15 +986,17 @@ class YandexMessengerAdapter(BasePlatformAdapter):
                     part for part in (text, *attachment_notes) if part
                 ).strip()
 
-        message_type = MessageType.TEXT
-        if media_urls:
-            message_type = MessageType.PHOTO if first_kind == "image" else MessageType.DOCUMENT
+        message_type = self._message_type_for_kind(first_kind) if media_urls else MessageType.TEXT
 
         # build_source() — публичный шов базового класса: он же штампует профиль
         # под маршрутизацию, поэтому свой SessionSource собирать не нужно.
         source = self.build_source(
             chat_id=chat_id,
-            chat_name=chat_id if chat_type != "dm" else (user_name or chat_id),
+            chat_name=(
+                (self._chat_meta.get(chat_id) or {}).get("name") or chat_id
+                if chat_type != "dm"
+                else (user_name or (self._chat_meta.get(chat_id) or {}).get("name") or chat_id)
+            ),
             chat_type=chat_type,
             user_id=sender.get("id"),
             user_name=user_name,
@@ -785,6 +1062,52 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             message_id=sent_ids[-1] if sent_ids else None,
             continuation_message_ids=tuple(sent_ids[:-1]),
         )
+
+    def _message_type_for_kind(self, kind: Optional[str]) -> MessageType:
+        """Вид вложения → тип события. Голосовые идут как audio/* и должны
+        попадать в VOICE, иначе STT Hermes их не трогает (AUDIO = файл)."""
+        if kind == "image":
+            return MessageType.PHOTO
+        if kind == "audio":
+            return MessageType.VOICE if self.audio_as_voice else MessageType.AUDIO
+        if kind == "video":
+            return MessageType.VIDEO
+        return MessageType.DOCUMENT
+
+    async def edit_message(
+        self, chat_id: str, message_id: str, content: str, *, finalize: bool = False
+    ) -> SendResult:
+        """Правка сообщения: у Яндекса это sendText с ``message_id``."""
+        if self._client is None:
+            return SendResult(success=False, error="Not connected", retryable=True)
+        try:
+            data = await self._api_post(
+                "/messages/sendText/",
+                {
+                    **_send_target(chat_id),
+                    "text": content,
+                    "message_id": int(message_id),
+                },
+            )
+        except YandexApiError as exc:
+            return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
+        except Exception as exc:  # noqa: BLE001
+            return SendResult(success=False, error=str(exc), retryable=True)
+        return SendResult(success=True, message_id=str(data.get("message_id") or message_id))
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        """Удалить своё сообщение: ``POST /messages/delete/``."""
+        if self._client is None:
+            return False
+        try:
+            await self._api_post(
+                "/messages/delete/",
+                {**_send_target(chat_id), "message_id": int(message_id)},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 — удаление не критично для хода
+            logger.warning("yandex_messenger: не удалось удалить %s (%s)", message_id, exc)
+            return False
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """В Bot API Яндекс Мессенджера нет индикатора «печатает» — молчим."""

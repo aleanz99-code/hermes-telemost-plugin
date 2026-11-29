@@ -56,7 +56,12 @@ YANDEX_MESSENGER_HOME_CHANNEL=0/0/<uuid>              # чат для доста
 ```
 YANDEX_MESSENGER_ALLOW_ALL_USERS=true        # отладка, отключает allowlist
 YANDEX_MESSENGER_API_URL=https://botapi.messenger.yandex.net/bot/v1
-YANDEX_MESSENGER_POLL_INTERVAL=2
+YANDEX_MESSENGER_POLL_INTERVAL=2              # только при LONG_POLL=false
+YANDEX_MESSENGER_LONG_POLL=true               # timeout=25, сервер сам ждёт
+YANDEX_MESSENGER_LONG_POLL_TIMEOUT=25
+YANDEX_MESSENGER_AUDIO_AS_VOICE=true          # audio/* → VOICE, включает STT
+YANDEX_MESSENGER_COMMAND_PALETTE=true         # голая /commands → кнопки
+YANDEX_MESSENGER_PALETTE_PIN=true             # закреплять палитру
 YANDEX_MESSENGER_AUTH_URL=                    # доступ через внешний портал
 YANDEX_MESSENGER_BOT_SLUG=                    # токен из реестра ботов
 YANDEX_MESSENGER_AUTH_SERVICE_TOKEN=
@@ -110,6 +115,10 @@ PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
 
 ## История версий
 
+- **0.3.0** — long polling (`timeout=25`), голосовые как `VOICE` (STT), имена чатов из
+  `/chats/get/`, правка (`edit_message`) и удаление (`delete_message`), кнопки
+  `suggest_buttons` для approvals и clarify (нажатие — `bot_request`); голая `/commands` —
+  закреплённая палитра кнопками (Статус, Новая сессия, Модель, Сессии, Стоп, Все команды).
 - **0.2.0** — входящие вложения: картинки (`images`, полноразмерный вариант) и файлы (`file`)
   качаются через `POST /messages/getFile/` с **JSON**-телом и складываются в `media_urls`
   события; в текст идёт пометка с путём. Лимит 25 МБ, отказы не теряются — остаётся пометка.

@@ -17,13 +17,21 @@ plugins/yandex_messenger/
 Hermes has no built-in Yandex Messenger adapter, and the Bot API differs from Telegram in ways that break naive ports:
 
 - `getUpdates` **deletes** every update below `offset` — the cursor has to live on disk, or a gateway restart silently eats queued messages.
-- There is **no long-poll**: no `timeout` parameter, so polling needs its own interval and backoff.
+- Long polling exists (`timeout` up to 25 s), unlike what the old docs claimed — the adapter uses it, with backoff only on errors.
 - **Webhook and polling are mutually exclusive** — if the bot has `webhook_url` set, `getUpdates` returns nothing.
 - Exactly one recipient per send: `chat_id` | `user_id` | `login`. An email in the update is a `login`, not a chat id.
 - `sendImage` / `sendFile` carry **no caption** — the caption goes as a separate text message.
 - Text limit is 6000 chars; messages are split at 4000 to leave room for engine prefixes.
 - Core accepts a custom event `metadata` **only from WhatsApp** (`gateway/session_envelope.py::_native_metadata`); anything else is dropped with `Native admission refused: invalid_params (metadata)`. The adapter therefore sets `metadata=None` — see [CHANGELOG](CHANGELOG.md) 0.1.1.
 - Inbound media needs `POST /messages/getFile/` with a **JSON** body — form-encoded returns `415 invalid_request`. Images arrive as galleries of one photo in several sizes; the original is the variant without `?size=` in its `file_id`.
+
+## Buttons and editing
+
+`send_buttons()` puts a `suggest_buttons` keyboard under a message; a press with a `server_action` directive comes back as a silent `bot_request` update (no message in the chat) and is routed to the approval/clarify resolvers. Approvals and `clarify` prompts therefore render as native buttons. Editing is `sendText` with `message_id`; deletion is `POST /messages/delete/`.
+
+`/commands` (bare) is intercepted and rendered as a pinned keyboard (`layout=true`, `persist=true`) — buttons use the `send_message` directive, so a press arrives as the plain command text. `/commands <page>` still goes to the core.
+
+There is **no** native "/" command menu in the Bot API (no `setMyCommands`); a command palette can only be emulated with buttons.
 
 ## Inbound media
 

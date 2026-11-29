@@ -1,7 +1,7 @@
 name: yandex_messenger
 label: Yandex Messenger
 kind: platform
-version: 0.2.0
+version: 0.3.0
 description: >
   Yandex Messenger (Яндекс 360 для бизнеса) bot adapter for Hermes Agent.
   Long-polling getUpdates in, REST sendText/sendImage/sendFile out.
@@ -32,4 +32,24 @@ optional_env:
   - name: YANDEX_MESSENGER_POLL_INTERVAL
     description: "Пауза между опросами getUpdates, секунды (по умолчанию 2)"
     prompt: "Poll interval, seconds"
+    password: false
+  - name: YANDEX_MESSENGER_LONG_POLL
+    description: "Long polling: сервер ждёт обновления до 25 с (по умолчанию true)"
+    prompt: "Long polling? (true/false)"
+    password: false
+  - name: YANDEX_MESSENGER_LONG_POLL_TIMEOUT
+    description: "Сколько секунд держать getUpdates (1–25, по умолчанию 25)"
+    prompt: "Long poll timeout, seconds"
+    password: false
+  - name: YANDEX_MESSENGER_AUDIO_AS_VOICE
+    description: "Голосовые (audio/*) отдавать как VOICE, чтобы работал STT (по умолчанию true)"
+    prompt: "Audio as voice? (true/false)"
+    password: false
+  - name: YANDEX_MESSENGER_COMMAND_PALETTE
+    description: "Голая /commands → палитра кнопками (по умолчанию true)"
+    prompt: "Command palette? (true/false)"
+    password: false
+  - name: YANDEX_MESSENGER_PALETTE_PIN
+    description: "Закреплять палитру в чате (по умолчанию true)"
+    prompt: "Pin palette? (true/false)"
     password: false

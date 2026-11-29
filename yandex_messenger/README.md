@@ -6,8 +6,9 @@
 
 ## Что делает
 
-- **Входящие:** длинный опрос `GET /bot/v1/messages/getUpdates` (параметр
-  `timeout` у Яндекса отсутствует, поэтому пауза между запросами 2 с).
+- **Входящие:** long polling `GET /bot/v1/messages/getUpdates` с `timeout=25`
+  (сервер держит ответ до 25 с); `YANDEX_MESSENGER_LONG_POLL=false` возвращает
+  обычный опрос с паузой `POLL_INTERVAL`.
 - **Исходящие:** `POST /messages/sendText`, `/messages/sendImage`,
   `/messages/sendFile`; длинный текст режется на 4000 символов.
 - **Авторизация:** штатные `YANDEX_MESSENGER_ALLOWED_USERS` (UUID или логин
@@ -39,13 +40,25 @@
 |---|---|
 | `getUpdates` **удаляет** обновления с `update_id < offset` | offset хранится в `~/.hermes/yandex_messenger_offset.json` и пишется после каждого обновления; иначе рестарт шлюза теряет сообщения молча |
 | Webhook и polling взаимоисключающи | адаптер только опрашивает; если у бота задан `webhook_url`, в лог уходит предупреждение — обновления не придут |
-| Нет параметра `timeout` (не long-poll) | фиксированная пауза `YANDEX_MESSENGER_POLL_INTERVAL`, по умолчанию 2 с, с экспоненциальным backoff при ошибках |
+| Long polling есть: `timeout` до 25 с | `_fetch_updates` передаёт `timeout`, пауза между запросами не нужна; backoff остаётся на ошибках |
 | Ровно один из `chat_id` / `user_id` / `login` | `send()` понимает `chat_id`, `user_id:<uuid>`, `login:<login>` и голый `login@домен` |
 | Нет индикатора «печатает» | `send_typing()` — no-op |
+| Редактирование — это `sendText` с `message_id` | `edit_message()`; `delete_message()` шлёт `/messages/delete/` |
+| Кнопки: `suggest_buttons`, элемент — `{title, directives}` | `send_buttons()`; нажатие `server_action` приходит полем `bot_request` и разводится на approval/clarify |
 | У `sendImage` / `sendFile` нет подписи | подпись уходит отдельным текстовым сообщением |
 | Лимит текста 6000 символов | режем на 4000, чтобы не упираться в край |
 | Доставка webhook — at-least-once | дедупликация по `chat_id:message_id` (TTL 1 ч) |
 | Ядро пускает произвольный `metadata` события **только от WhatsApp** (`gateway/session_envelope.py::_native_metadata`); для остальных платформ событие отбрасывается с `Native admission refused: invalid_params (metadata)` | адаптер ставит `metadata=None`; данные портала и так лежат в `raw_message` и `source` — читать их из `event.metadata` нельзя ни в адаптере, ни в хуках |
+
+## Палитра команд
+
+Голая `/commands` перехватывается адаптером и превращается в закреплённое
+сообщение с кнопками (`suggest_buttons`, `layout=true`, `persist=true`):
+Статус, Новая сессия, Модель, Сессии, Стоп, Все команды. Кнопки используют
+директиву `send_message`, поэтому нажатие приходит обычным текстом команды и
+обрабатывается штатным шлюзом. С аргументами (`/commands 2`) команда уходит
+ядру как есть. Выключается `YANDEX_MESSENGER_COMMAND_PALETTE=false`,
+закрепление — `YANDEX_MESSENGER_PALETTE_PIN=false`.
 
 ## Ограничения текущей версии
 
