@@ -13,10 +13,10 @@ Inbound by long-polling `getUpdates`; outbound via `sendText` / `sendImage` / `s
 
 ```
 plugins/yandex_messenger/
-├── adapter.py        # ~1580 lines: polling loop, auth gate, send/chunking/dedup
+├── adapter.py        # polling, access checks, sending, deduplication
 ├── plugin.yaml       # manifest: requires_env / optional_env
 ├── __init__.py       # register()
-└── tests/            # 63 offline tests, httpx client stubbed
+└── tests/            # offline adapter tests with a stubbed HTTP client
 ```
 
 ## Why this exists
@@ -34,7 +34,7 @@ Hermes has no built-in Telemost (ex-Yandex Messenger) adapter, and the Bot API d
 
 ## Buttons and editing
 
-`send_buttons()` puts a `suggest_buttons` keyboard under a message; a press with a `server_action` directive comes back as a silent `bot_request` update (no message in the chat) and is routed to the approval/clarify resolvers. Approvals and `clarify` prompts therefore render as native buttons. Editing is `sendText` with `message_id`; deletion is `POST /messages/delete/`.
+`send_buttons()` puts a `suggest_buttons` keyboard under a message; a press with a `server_action` directive comes back as a silent `bot_request` update (no message in the chat) and is routed to the approval/clarify resolvers. Approvals in verified private chats and single-choice `clarify` prompts render as native buttons; group exec approvals are declined (including the text fallback). Editing is `sendText` with `message_id`; deletion is `POST /messages/delete/`.
 
 `/commands` (bare) is intercepted and rendered as a pinned keyboard (`layout=true`, `persist=true`) — buttons use the `send_message` directive, so a press arrives as the plain command text. `/commands <page>` still goes to the core.
 
@@ -60,28 +60,35 @@ Images and documents are downloaded and cached, then handed to the agent as file
 ## Install
 
 ```bash
-unzip yandex_messenger_plugin.zip
-cd yandex_messenger_plugin
-./install.sh --token '<bot OAuth token>'
+git clone https://github.com/aleanz99-code/hermes-yandex-messenger-.git hermes-yandex-messenger
+cd hermes-yandex-messenger
+./install.sh
 ```
 
-or manually:
+Enter the bot OAuth token issued under **Yandex 360 → Telemost → Bots** at
+the hidden prompt. Use the issued value as-is; current tokens may start with
+`y0__`, but the installer does not require a prefix. Never pass the token on
+the command line. See [INSTALL.md](INSTALL.md) for protected stdin, reinstalling,
+and targeting a non-default Hermes profile.
+
+Set `YANDEX_MESSENGER_ALLOWED_USERS` in the target profile's `.env` before
+starting the gateway. If it is already running, restart it to load the changes.
+For the default profile (omit `--profile default` if `HERMES_HOME` already
+points to a named profile):
 
 ```bash
-cp -R yandex_messenger ~/.hermes/plugins/
-hermes plugins enable yandex_messenger
-hermes gateway restart
+hermes --profile default gateway restart
 ```
 
-Requirements: Hermes Agent with the platform plugin API (`gateway.platforms.base.BasePlatformAdapter`, `gateway.platforms.helpers.MessageDeduplicator`), Python 3.11+. Last verified against Hermes v0.22.6.
+Requirements: Git, Bash, Python 3.11+, and `hermes` on `PATH` with the platform plugin API. Adapter CI targets Hermes v0.22.6.
 
 ## Configure
 
-`~/.hermes/.env`:
+`$HERMES_HOME/.env` (default: `~/.hermes/.env`):
 
 ```ini
-YANDEX_MESSENGER_TOKEN=<bot OAuth token>          # required
-YANDEX_MESSENGER_ALLOWED_USERS=<uuid>,<login>     # who may talk to the agent
+# YANDEX_MESSENGER_TOKEN is set by the installer
+YANDEX_MESSENGER_ALLOWED_USERS=<user-guid-1>,<user-guid-2>  # who may talk to the agent
 YANDEX_MESSENGER_HOME_CHANNEL=0/0/<uuid>          # cron delivery target
 # optional
 YANDEX_MESSENGER_API_URL=https://botapi.messenger.yandex.net/bot/v1
@@ -93,36 +100,33 @@ YANDEX_MESSENGER_COMMAND_PALETTE=true             # bare /commands -> pinned key
 YANDEX_MESSENGER_PALETTE_PIN=true
 YANDEX_MESSENGER_REACTIONS=true                   # set/read reactions, enables get_reactions
 YANDEX_MESSENGER_DUMP_UPDATES=                    # debug: JSONL of raw updates
-YANDEX_MESSENGER_ALLOW_ALL_USERS=true             # debug only, disables the allowlist
+YANDEX_MESSENGER_ALLOW_ALL_USERS=false            # keep the allowlist enforced
 ```
 
-Need a GUID for the allowlist:
-
-```bash
-curl -s -G -H "Authorization: OAuth $TOKEN" --data-urlencode "login=user@company.ru" \
-  https://botapi.messenger.yandex.net/bot/v1/users/getUserLink
-```
+Use a comma-separated list of Yandex user GUIDs (UUIDs) in the allowlist.
+Logins and email addresses are not accepted there. To look up a GUID by
+login, see the Bot API's `GET /bot/v1/users/getUserLink` endpoint. Keep
+authorization headers out of shell history, process arguments, and logs.
 
 Optional portal integration (not needed for a standalone install): `YANDEX_MESSENGER_AUTH_URL`, `YANDEX_MESSENGER_BOT_SLUG`, `YANDEX_MESSENGER_AUTH_SERVICE_TOKEN` — lets an external auth service decide who is allowed and hand out the bot token. Leave empty and access falls back to the env allowlist.
 
 ## Verify
 
 ```bash
-hermes plugins validate ~/.hermes/plugins/yandex_messenger
-hermes gateway status          # expect a "Telemost (ex-Yandex Messenger)" line, active
-curl -s -H "Authorization: OAuth $TOKEN" https://botapi.messenger.yandex.net/bot/v1/self/get
+hermes --profile default plugins validate "${HERMES_HOME:-$HOME/.hermes}/plugins/yandex_messenger"
+hermes --profile default gateway status
 ```
 
-Tests (offline, no network):
+From the repository root, run the offline installer smoke tests (no Hermes or credentials needed):
 
 ```bash
-cd ~/.hermes/hermes-agent
-PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
-  ~/.hermes/plugins/yandex_messenger/tests -q -o addopts=
-# 63 passed
+bash -n install.sh
+python3 -B tests/test_installer.py -v
 ```
 
-Note: if the ambient `.env` carries `BOT_SLUG` / `AUTH_URL`, the adapter talks to the real portal during tests — blank `adapter.bot_slug` in the test factory.
+For adapter tests, use a clean Hermes environment and the command in
+[INSTALL.md](INSTALL.md#тесты). The [CI workflow](.github/workflows/ci.yml)
+runs both suites without bot credentials.
 
 ## Alternatives
 

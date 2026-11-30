@@ -22,28 +22,23 @@
   обычный опрос с паузой `POLL_INTERVAL`.
 - **Исходящие:** `POST /messages/sendText`, `/messages/sendImage`,
   `/messages/sendFile`; длинный текст режется на 5900 символов.
-- **Авторизация:** штатные `YANDEX_MESSENGER_ALLOWED_USERS` (UUID или логин
-  через запятую) и `YANDEX_MESSENGER_ALLOW_ALL_USERS`.
+- **Авторизация:** `YANDEX_MESSENGER_ALLOWED_USERS` принимает только GUID (UUID)
+  пользователей через запятую, не логины и не адреса почты. GUID можно найти по
+  логину через `GET /bot/v1/users/getUserLink`. Для отладки есть
+  `YANDEX_MESSENGER_ALLOW_ALL_USERS`.
 - **Cron:** `deliver=yandex_messenger` работает и в отдельном процессе
   (`standalone_sender_fn`), домашний чат — `YANDEX_MESSENGER_HOME_CHANNEL`.
 
 ## Установка
 
-1. Создать бота: Яндекс 360 для бизнеса → **Телемост → Боты** → создать,
-   там же выдаётся OAuth-токен (`At...`). Бота добавить в нужные чаты
-   (в личке с ботом он тоже работает).
-2. Положить токен в `~/.hermes/.env`:
-   ```
-   YANDEX_MESSENGER_TOKEN=At...
-   YANDEX_MESSENGER_ALLOWED_USERS=<uuid-или-логин>,...
-   YANDEX_MESSENGER_HOME_CHANNEL=0/0/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-   ```
-3. Включить плагин и перезапустить шлюз:
-   ```
-   hermes plugins enable yandex_messenger
-   hermes gateway restart
-   ```
-4. Проверить: `hermes gateway status` (строка Yandex Messenger) и написать боту.
+Создайте бота в Яндекс 360 → **Телемост → Боты**. Используйте выданный там
+OAuth-токен бота целиком (у современных токенов встречается префикс `y0__`;
+ориентируйтесь на значение из интерфейса, а не на префикс).
+
+Клонируйте репозиторий и запустите `./install.sh` из его корня. Ввод токена
+скрыт; не передавайте токен аргументом. Затем настройте список разрешённых
+пользователей, перезапустите шлюз и напишите боту. Команды установки, режим
+`--token-stdin` и настройка профиля — в [INSTALL.md](../INSTALL.md).
 
 ## Особенности API, из-за которых код выглядит именно так
 
@@ -55,7 +50,7 @@
 | Ровно один из `chat_id` / `user_id` / `login` | `send()` понимает `chat_id`, `user_id:<uuid>`, `login:<login>` и голый `login@домен` |
 | Нет индикатора «печатает» | `send_typing()` — no-op |
 | Редактирование — это `sendText` с `message_id` | `edit_message()`; `delete_message()` шлёт `/messages/delete/` |
-| Кнопки: `suggest_buttons`, элемент — `{title, directives}` | `send_buttons()`; нажатие `server_action` приходит полем `bot_request` и разводится на approval/clarify |
+| Кнопки: `suggest_buttons`, элемент — `{title, directives}` | `send_buttons()`; нажатие `server_action` приходит полем `bot_request` и разводится на approval/clarify; exec approvals — только в проверенном личном чате |
 | У `sendImage` / `sendFile` нет подписи | подпись уходит отдельным текстовым сообщением |
 | Лимит текста 6000 символов | режем на 5900, чтобы не упираться в край |
 | Доставка webhook — at-least-once | дедупликация по `chat_id:message_id` (TTL 1 ч) |
@@ -95,22 +90,15 @@
   `media_types` события, в текст — пометка `context_note()`. Лимит 25 МБ:
   больше — пометка в тексте, без скачивания. Стикеры не скачиваются (у них
   нет тела), остаётся пометка `[стикер]`.
-- Кнопки (`suggest_buttons` / `action_buttons`) не используются — approvals и
-  clarify приходят обычным текстом.
-- Реакции и события состава чата (`get_reactions`, `get_members_changed`)
-  игнорируются.
+- Approvals и clarify с выбором одного варианта используют `suggest_buttons`;
+  clarify с несколькими вариантами остаётся текстовым.
+- События изменения состава чата не обрабатываются.
 
 ## Тесты
 
-```bash
-cd ~/.hermes/hermes-agent
-PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
-    ~/.hermes/plugins/yandex_messenger/tests -q -o addopts=
-```
-
-18 проверок: разбор обновлений, дубли, offset между рестартами, chunking,
-адресация `chat_id/user_id/login`, ошибки API, отсутствие токена.
-Сеть не используется — httpx-клиент подменён заглушкой.
+См. [запуск тестов](../INSTALL.md#тесты). Тесты проверяют разбор обновлений,
+дедупликацию, offset, отправку, права доступа, медиа и обработку ошибок API.
+Сеть не используется: HTTP-клиент подменён заглушкой.
 
 ## Проверка плагина
 

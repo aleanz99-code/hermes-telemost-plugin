@@ -286,10 +286,18 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             _extra_or_secret(extra, "bot_slug", "YANDEX_MESSENGER_BOT_SLUG") or ""
         ).strip()
         self._runtime_refreshed_at = 0.0
+        self._registry_disabled = False
         self._runtime_task: Optional[asyncio.Task] = None
 
         self._portal_cache: dict[str, tuple[float, Optional[dict]]] = {}
         self._deny_sent: dict[str, float] = {}
+        # Callback payload is untrusted. Keep the authorized action server-side;
+        # buttons carry only a short-lived, single-use opaque reference.
+        self._button_actions: dict[str, tuple[float, str, str, dict[str, Any]]] = {}
+        # The approval prompt has a destination but no requester field. Use only
+        # the peer observed on authenticated private updates, never the last
+        # speaker in a shared chat. An empty value marks conflicting evidence.
+        self._approval_dm_peers: dict[str, str] = {}
 
         self._client: Optional["httpx.AsyncClient"] = None
         self._poll_task: Optional[asyncio.Task] = None
@@ -328,6 +336,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
     # ── HTTP ────────────────────────────────────────────────────────────────
 
     def _headers(self) -> dict[str, str]:
+        if self._registry_disabled or not self.token:
+            raise YandexApiError("бот отключён или токен не задан", status=403)
         return {"Authorization": f"OAuth {self.token}"}
 
     async def _api_get(self, path: str, params: Optional[dict] = None) -> dict:
@@ -358,13 +368,15 @@ class YandexMessengerAdapter(BasePlatformAdapter):
 
     @staticmethod
     def _decode(resp: "httpx.Response", path: str) -> dict:
+        status = int(getattr(resp, "status_code", 0) or 0)
         try:
             data = resp.json()
-        except Exception:  # noqa: BLE001 — не-JSON ответ значит проблемы на стороне API
-            data = {"ok": False, "description": (resp.text or "")[:300]}
-        if not data.get("ok", False):
-            description = data.get("description") or f"HTTP {resp.status_code}"
-            raise YandexApiError(f"{path}: {description}", status=resp.status_code)
+        except Exception:  # noqa: BLE001 — не-JSON ответ внешней стороны
+            data = None
+        if not (200 <= status < 300) or not isinstance(data, dict) or data.get("ok") is not True:
+            # Никогда не возвращаем upstream description/text: прокси может
+            # вложить туда OAuth-токен, URL с ключом или приватный ответ.
+            raise YandexApiError(f"{path}: HTTP {status} (Bot API error)", status=status)
         return data
 
     # ── входящие вложения ───────────────────────────────────────────────────
@@ -377,22 +389,27 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         ``content-type``, а не JSON-обёртка.
         """
         assert self._client is not None
-        resp = await self._client.post(
-            f"{self.api_url}/messages/getFile/",
-            json={"file_id": file_id},
-            headers=self._headers(),
-        )
-        if getattr(resp, "status_code", 0) != 200:
-            raise YandexApiError(
-                f"/messages/getFile/: HTTP {resp.status_code}",
-                status=int(getattr(resp, "status_code", 0) or 0),
-            )
-        data = bytes(getattr(resp, "content", b"") or b"")
-        if not data:
-            raise YandexApiError("/messages/getFile/: пустой ответ")
-        headers = getattr(resp, "headers", None) or {}
-        mime = str(headers.get("content-type") or "").split(";")[0].strip()
-        return data, mime or "application/octet-stream"
+        async with self._client.stream(
+            "POST", f"{self.api_url}/messages/getFile/",
+            json={"file_id": file_id}, headers=self._headers(),
+        ) as resp:
+            if resp.status_code != 200:
+                raise YandexApiError(
+                    f"/messages/getFile/: HTTP {resp.status_code}", status=resp.status_code,
+                )
+            headers = resp.headers or {}
+            declared = int(headers.get("content-length") or 0)
+            if declared > MAX_ATTACHMENT_BYTES:
+                raise YandexApiError("/messages/getFile/: файл слишком большой")
+            data = bytearray()
+            async for chunk in resp.aiter_bytes():
+                if len(data) + len(chunk) > MAX_ATTACHMENT_BYTES:
+                    raise YandexApiError("/messages/getFile/: файл слишком большой")
+                data.extend(chunk)
+            if not data:
+                raise YandexApiError("/messages/getFile/: пустой ответ")
+            mime = str(headers.get("content-type") or "").split(";")[0].strip()
+            return bytes(data), mime or "application/octet-stream"
 
     async def _download_attachment(self, item: dict[str, Any]) -> dict[str, Any]:
         """Скачать одно вложение и закешировать.
@@ -450,6 +467,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         """
         if not attachments:
             return [], [], [], None
+        overflow = max(0, len(attachments) - 10)
+        attachments = attachments[:10]
         semaphore = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
 
         async def limited(item: dict[str, Any]) -> dict[str, Any]:
@@ -461,6 +480,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         paths = [r["path"] for r in results if r.get("path")]
         types = [r["media_type"] for r in results if r.get("path")]
         notes = [r["note"] for r in results if r.get("note")]
+        if overflow:
+            notes.append(f"[{overflow} вложений не обработаны: лимит 10 на сообщение]")
         first_kind = next((r["kind"] for r in results if r.get("path")), None)
         return paths, types, notes, first_kind
 
@@ -502,9 +523,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         await self._sync_reaction_settings(self.reactions)
         if info.get("webhook_url"):
             logger.warning(
-                "yandex_messenger: у бота задан webhook_url=%s — getUpdates не будет "
-                "отдавать обновления, пока вебхук не сброшен",
-                info["webhook_url"],
+                "yandex_messenger: у бота задан webhook_url — getUpdates не будет "
+                "отдавать обновления, пока вебхук не сброшен"
             )
 
         # Один бот — один процесс: два шлюза с одним токеном съедят обновления друг друга.
@@ -561,6 +581,9 @@ class YandexMessengerAdapter(BasePlatformAdapter):
     async def _poll_loop(self) -> None:
         backoff_index = 0
         while True:
+            if self._registry_disabled:
+                await asyncio.sleep(5.0)
+                continue
             try:
                 updates = await self._fetch_updates()
             except asyncio.CancelledError:
@@ -580,6 +603,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
                 continue
 
             for update in updates:
+                if self._registry_disabled:
+                    break  # registry revoked the bot while a batch was in flight
                 try:
                     await self._handle_update(update)
                 except Exception:  # noqa: BLE001 — одно битое обновление не роняет цикл
@@ -621,6 +646,14 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         resp = await self._client.get(
             f"{self.auth_url}/bots/{self.bot_slug}/runtime", headers=headers
         )
+        if resp.status_code in (401, 403, 404, 409):
+            # Explicitly denied, removed or disabled by the registry: never fall back
+            # to an env token or keep using a stale token after a refresh.
+            self._registry_disabled = True
+            self.token = ""
+            self._runtime_refreshed_at = asyncio.get_running_loop().time()
+            logger.warning("yandex_messenger: бот %s удалён или выключен в реестре", self.bot_slug)
+            return False
         if resp.status_code != 200:
             logger.warning(
                 "yandex_messenger: реестр ботов не отдал конфиг для %s (HTTP %s)",
@@ -635,6 +668,7 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         if token != self.token:
             logger.info("yandex_messenger: токен для %s подтянут из реестра", self.bot_slug)
         self.token = token
+        self._registry_disabled = False
         settings = data.get("settings") or {}
         interval = settings.get("poll_interval") if isinstance(settings, dict) else None
         try:
@@ -727,19 +761,49 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         user_id = str(sender.get("id") or "").strip()
         if not user_id:
             return False
-        if user_id.lower() in self.env_allow:
-            return True
         if self.auth_url:
             try:
                 portal_user = await self._portal_user(user_id)
-            except Exception as exc:  # noqa: BLE001 — fail-closed
-                logger.warning("yandex_messenger: портал недоступен при нажатии кнопки (%s)", exc)
-                return False
-            return bool(portal_user) and bool(portal_user.get("is_active", True))
-        # Своей проверки нет — спрашиваем ядро; None значит «проверки нет»,
-        # и тогда нажатие разрешено так же, как разрешено писать сообщения.
-        decision = self._is_sender_authorized(user_id, chat_type, chat_id or None)
-        return decision is not False
+            except YandexApiError as exc:
+                if exc.status in (401, 403) or 400 <= exc.status < 500:
+                    return False  # explicit portal denial, never emergency bypass
+                logger.warning("yandex_messenger: портал недоступен (%s)", exc)
+                return user_id.lower() in self.env_allow
+            except Exception as exc:  # noqa: BLE001 — аварийный список только при недоступности
+                logger.warning("yandex_messenger: портал недоступен при проверке доступа (%s)", exc)
+                return user_id.lower() in self.env_allow
+            # Явный отказ (404, блокировка, некорректный ответ) НЕ обходится
+            # аварийным списком. is_active должен быть именно boolean true.
+            return isinstance(portal_user, dict) and portal_user.get("is_active") is True
+        if user_id.lower() in self.env_allow:
+            return True
+        # Без портала только положительный ответ Hermes может разрешить
+        # побочный эффект (кнопку, скачивание, палитру). Unknown — отказ.
+        return self._is_sender_authorized(user_id, chat_type, chat_id or None) is True
+
+    def _issue_button_action(self, chat_id: str, name: str, payload: dict[str, Any]) -> dict:
+        """Выдать одноразовую ссылку на действие, не доверяя payload из клиента."""
+        now = time.monotonic()
+        self._button_actions = {
+            key: value for key, value in self._button_actions.items() if now - value[0] < 900
+        }
+        if len(self._button_actions) >= 1000:
+            self._button_actions.pop(next(iter(self._button_actions)))
+        nonce = uuid.uuid4().hex
+        self._button_actions[nonce] = (now, chat_id, name, payload)
+        return {"nonce": nonce}
+
+    def _consume_button_action(self, chat_id: str, name: str, supplied: dict) -> Optional[dict]:
+        nonce = supplied.get("nonce")
+        if not isinstance(nonce, str) or not nonce:
+            return None
+        action = self._button_actions.pop(nonce, None)
+        if action is None:
+            return None
+        created, origin_chat, expected_name, payload = action
+        if time.monotonic() - created >= 900 or origin_chat != chat_id or expected_name != name:
+            return None
+        return payload
 
     async def _handle_bot_request(self, update: dict) -> None:
         """Кнопки с ``server_action``: молчаливое нажатие без сообщения в чате.
@@ -765,7 +829,19 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         payload = action.get("payload")
         if not isinstance(payload, dict):
             payload = {}
+        if chat_type != "dm":
+            logger.warning("yandex_messenger: server_action в групповом чате отклонён")
+            return
+        if name == "approval" and self._approval_dm_peer(chat_id) != str(sender.get("id")).strip():
+            return
+        payload = self._consume_button_action(chat_id, name, payload)
+        if payload is None:
+            logger.warning("yandex_messenger: неизвестная/просроченная кнопка отклонена")
+            return
         if name == "approval":
+            if (not payload.get("session_key") or not payload.get("request_id")
+                    or payload.get("requester_id") != self._approval_dm_peer(chat_id)):
+                return
             try:
                 from tools.approval import resolve_gateway_approval
 
@@ -947,19 +1023,35 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             logger.warning("yandex_messenger: реакция не поставлена (%s)", exc)
             return False
 
+    def _approval_dm_peer(self, chat_id: str) -> str:
+        if (self._chat_meta.get(chat_id) or {}).get("type") != "dm":
+            return ""
+        return self._approval_dm_peers.get(chat_id, "")
+
+    @staticmethod
+    def _decline_approval(error: str) -> SendResult:
+        # A structured decline tells Hermes not to fall back to /approve text
+        # and to remove the pending request, rather than wait for its timeout.
+        return SendResult(success=False, error=error, raw_response={"code": "egress_declined"})
+
     async def _send_exec_approval_prompt(self, prompt: Any) -> SendResult:
-        """Кнопки подтверждения: нажатие уходит как server_action в bot_request."""
+        requester_id = self._approval_dm_peer(prompt.chat_id)
+        if not requester_id:
+            return self._decline_approval("Approvals require a verified private chat")
+        if not prompt.request_id:
+            return self._decline_approval("Approval request_id missing")
         buttons = [
             {
                 "title": str(label),
                 "directives": [{
                     "type": "server_action",
                     "name": "approval",
-                    "payload": {
+                    "payload": self._issue_button_action(prompt.chat_id, "approval", {
                         "session_key": prompt.session_key,
                         "request_id": prompt.request_id,
+                        "requester_id": requester_id,
                         "choice": choice,
-                    },
+                    }),
                 }],
             }
             for label, choice, _style in prompt.actions
@@ -973,6 +1065,11 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         """Вопрос агента с вариантами — кнопками, свободный ответ — текстом."""
         if not choices:
             return await self.send(chat_id=chat_id, content=question, metadata=metadata)
+        if (self._chat_meta.get(chat_id) or {}).get("type") == "group":
+            return await super().send_clarify(
+                chat_id=chat_id, question=question, choices=choices,
+                clarify_id=clarify_id, session_key=session_key, metadata=metadata,
+            )
         multi = False
         try:
             from tools.clarify_gateway import get_pending
@@ -995,7 +1092,9 @@ class YandexMessengerAdapter(BasePlatformAdapter):
                 "directives": [{
                     "type": "server_action",
                     "name": "clarify",
-                    "payload": {"clarify_id": clarify_id, "response": str(choice)},
+                    "payload": self._issue_button_action(
+                        chat_id, "clarify", {"clarify_id": clarify_id, "response": str(choice)}
+                    ),
                 }],
             }
             for choice in choices
@@ -1005,7 +1104,9 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             "directives": [{
                 "type": "server_action",
                 "name": "clarify_other",
-                "payload": {"clarify_id": clarify_id},
+                "payload": self._issue_button_action(
+                    chat_id, "clarify_other", {"clarify_id": clarify_id}
+                ),
             }],
         })
         return await self.send_buttons(chat_id, "\n".join(lines), buttons)
@@ -1047,7 +1148,13 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         try:
             path = Path(self.dump_updates).expanduser()
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
+            # Сырые обновления содержат сообщения даже от отказанных людей.
+            # Не следуем symlink; файл владельца доступен только владельцу.
+            fd = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600
+            )
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
                 handle.write(json.dumps(update, ensure_ascii=False) + "\n")
         except Exception as exc:  # noqa: BLE001 — отладка не должна ломать приём
             logger.warning("yandex_messenger: дамп апдейта не записан (%s)", exc)
@@ -1091,41 +1198,20 @@ class YandexMessengerAdapter(BasePlatformAdapter):
 
         chat_type = _CHAT_TYPES.get(str(chat.get("type") or ""), "group")
         user_name = sender.get("display_name") or sender.get("login") or None
+        # Auth before chat lookup, palette, or network/file downloads. The
+        # gateway's later admission check alone is too late for side effects.
+        sender_id = str(sender.get("id") or "").strip()
+        if not await self._sender_allowed(sender, chat_type, chat_id):
+            if self.auth_url:
+                await self._notify_denied(chat_id, "Доступ к агенту не выдан или проверка недоступна.")
+            return
+        if chat_type == "dm":
+            if self._approval_dm_peers.setdefault(chat_id, sender_id) != sender_id:
+                self._approval_dm_peers[chat_id] = ""
+        elif chat_id in self._approval_dm_peers:
+            self._approval_dm_peers[chat_id] = ""
         await self._ensure_chat_title(chat_id, chat_type)
-
-        # Доступ через внешний портал (если настроен): одна учётка — одни права.
-        role_authorized = False
-        portal_user: Optional[dict] = None
-        if self.auth_url:
-            try:
-                portal_user = await self._portal_user(str(sender.get("id") or ""))
-            except Exception as exc:  # noqa: BLE001 — fail-closed, кроме аварийного списка
-                logger.warning("yandex_messenger: проверка доступа недоступна (%s)", exc)
-                sender_id = str(sender.get("id") or "").strip().lower()
-                if sender_id and sender_id in self.env_allow:
-                    # Портал недоступен, но это владелец из ALLOWED_USERS —
-                    # пускаем, иначе сбой auth-service отрезает от агента всех.
-                    logger.warning("yandex_messenger: доступ по аварийному списку для %s", sender_id)
-                    role_authorized = True
-                else:
-                    await self._notify_denied(
-                        chat_id, "Проверка доступа временно недоступна. Попробуйте позже."
-                    )
-                    return
-            if role_authorized:
-                pass
-            elif portal_user is None:
-                await self._notify_denied(
-                    chat_id,
-                    "Доступ к агенту не выдан: этой учётной записи Мессенджера нет в "
-                    "портале. Попросите администратора привязать её в карточке пользователя.",
-                )
-                return
-            elif not portal_user.get("is_active", True):
-                await self._notify_denied(chat_id, "Учётная запись в портале заблокирована.")
-                return
-            else:
-                role_authorized = True
+        role_authorized = bool(self.auth_url)
 
         # Палитра команд: голая /commands → кнопки вместо простыни текста.
         # С аргументами (например, /commands 2) отдаём штатному шлюзу.
@@ -1183,6 +1269,12 @@ class YandexMessengerAdapter(BasePlatformAdapter):
             # Сырые данные и так лежат в raw_message и source.
             metadata=None,
         )
+        # The queue can exist before the prompt is rendered; do not let typed
+        # commands in a shared chat reach Hermes's session-wide resolver.
+        if event.get_command() in {"approve", "deny"} and (
+            chat_type != "dm" or self._approval_dm_peer(chat_id) != sender_id
+        ):
+            return
         await self.handle_message(event)
 
     # ── отправка ────────────────────────────────────────────────────────────
@@ -1194,6 +1286,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
+        if (metadata or {}).get("is_approval_prompt") and not self._approval_dm_peer(chat_id):
+            return self._decline_approval("Approvals require a verified private chat")
         chunks = _split_text(content)
         if not chunks:
             return SendResult(success=False, error="пустое сообщение")
@@ -1222,9 +1316,18 @@ class YandexMessengerAdapter(BasePlatformAdapter):
                 data = await self._api_post("/messages/sendText/", payload)
                 sent_ids.append(str(data.get("message_id")))
         except YandexApiError as exc:
-            return SendResult(success=False, error=str(exc), retryable=exc.status >= 500)
+            return SendResult(
+                success=False, error=str(exc),
+                retryable=not sent_ids and (exc.status == 429 or exc.status >= 500),
+                continuation_message_ids=tuple(sent_ids),
+                raw_response={"sent_message_ids": sent_ids} if sent_ids else None,
+            )
         except Exception as exc:  # noqa: BLE001
-            return SendResult(success=False, error=str(exc), retryable=True)
+            return SendResult(
+                success=False, error=str(exc), retryable=not sent_ids,
+                continuation_message_ids=tuple(sent_ids),
+                raw_response={"sent_message_ids": sent_ids} if sent_ids else None,
+            )
 
         return SendResult(
             success=True,
@@ -1376,17 +1479,18 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         if raw.startswith("file://"):
             raw = raw[len("file://"):]
         if raw.startswith(("http://", "https://")):
-            assert self._client is not None
-            resp = await self._client.get(raw)
-            if getattr(resp, "status_code", 0) != 200:
-                raise YandexApiError(f"картинка не скачана: HTTP {resp.status_code}")
-            declared = int((getattr(resp, "headers", {}) or {}).get("content-length") or 0)
-            if declared > MAX_ATTACHMENT_BYTES:
-                raise YandexApiError(
-                    f"картинка слишком большая: {declared} байт (лимит {MAX_ATTACHMENT_BYTES})"
-                )
-            data = bytes(getattr(resp, "content", b"") or b"")
-            name = Path(raw.split("?")[0]).name or "image.jpg"
+            # Не загружаем URL через Bot API-клиент: он не защищён от SSRF.
+            # Ядро проверяет DNS/IP и каждый редирект, читает поток с лимитом.
+            from gateway.platforms.base import cache_image_from_url
+            from tools.url_safety import is_safe_url
+
+            if not is_safe_url(raw):
+                raise YandexApiError("небезопасный URL картинки")
+            cached = Path(await cache_image_from_url(raw, retries=0))
+            if not cached.is_file() or cached.stat().st_size > MAX_ATTACHMENT_BYTES:
+                raise YandexApiError("картинка слишком большая или не сохранена")
+            data = cached.read_bytes()
+            name = Path(raw.split("?", 1)[0]).name or "image.jpg"
         else:
             path = Path(raw)
             if not path.is_file():
@@ -1532,6 +1636,7 @@ async def _standalone_send(
 
     adapter = YandexMessengerAdapter.__new__(YandexMessengerAdapter)  # без Base.__init__
     adapter.token = token
+    adapter._registry_disabled = False
     adapter.api_url = api_url
     adapter._client = httpx.AsyncClient(timeout=HTTP_TIMEOUT) if httpx else None
     if adapter._client is None:

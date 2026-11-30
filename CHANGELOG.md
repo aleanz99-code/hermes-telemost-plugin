@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 — 2026-11-30
+
+- Bind approval/clarification buttons to one-time server-issued actions; decline group exec approvals without text fallback and reject shared-chat typed approval commands.
+- Prioritize explicit portal denials, stop polling when the registry disables or removes a bot, and cap inbound downloads by streaming and attachment count.
+- Protect image URL fetches from SSRF, sanitize upstream API errors and webhook logs, and limit raw update dump permissions.
+- Rework installer: token only by hidden prompt or stdin, atomic 0600 `.env` update, backups outside plugin discovery, explicit profile enablement and regression tests.
+- Add isolated CI for adapter and installer, update portable installation docs and GUID-only allowlist guidance.
+
 ## 0.4.4 — 2026-11-29
 
 - README rewritten to match the new repository description: platform named first (Telemost, ex-Yandex

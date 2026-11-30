@@ -4,58 +4,70 @@
 Яндекс 360 для бизнеса)
 через Bot API. Ядро Hermes не правится — всё лежит в одном каталоге плагина.
 
-## Состав архива
-
-- `yandex_messenger/` — плагин (adapter.py, `__init__.py`, `plugin.yaml`, README, тесты)
-- `install.sh` — копирование в `~/.hermes/plugins/`, запись токена, включение плагина
-- `INSTALL.md` — этот файл
-
 ## Требования
 
-- Hermes Agent с plugin-API платформ (`gateway.platforms.base.BasePlatformAdapter`,
-  `gateway.platforms.helpers.MessageDeduplicator`). Проверено на текущем инстансе
-  Python 3.11.
+- Git, Bash и Python 3.11+ на Linux, macOS или WSL.
+- `hermes` в `PATH`, с поддержкой плагинов платформ. Тесты CI нацелены на Hermes v0.22.6.
 - `httpx` — уже в зависимостях Hermes, ставить ничего не нужно.
 - Бот в Яндекс 360 для бизнеса: **Телемост → Боты** → создать → получить
-  OAuth-токен. Бота добавить в чаты, где он должен отвечать.
+  OAuth-токен. У современных токенов встречается префикс `y0__`, но установщик
+  не требует конкретного префикса. Добавьте бота в нужные чаты.
 - Никакой внешний auth-service и портал не требуется: без
   `YANDEX_MESSENGER_AUTH_URL` доступ считается по allowlist из env.
 
 ## Установка
 
 ```bash
-unzip yandex_messenger_plugin.zip
-cd yandex_messenger_plugin
-./install.sh --token '<OAuth-токен бота>'
+git clone https://github.com/aleanz99-code/hermes-yandex-messenger-.git hermes-yandex-messenger
+cd hermes-yandex-messenger
+./install.sh
 ```
 
-Или вручную:
+Введите токен в скрытом приглашении. Установщик копирует плагин в
+`$HERMES_HOME/plugins/yandex_messenger` и включает его командой Hermes.
+По умолчанию `HERMES_HOME` — `~/.hermes`. Установщик включает плагин именно
+в выбранном `HERMES_HOME`, даже если в `active_profile` сохранён другой профиль.
+Для именованного профиля укажите абсолютный путь, например
+`export HERMES_HOME="$HOME/.hermes/profiles/my-profile"`. В последующих командах
+Hermes используйте тот же профиль; для корневого `HERMES_HOME` добавляйте
+`--profile default` перед подкомандой, чтобы не переключиться на сохранённый профиль.
+
+Для автоматизации передайте токен через stdin из доступного только владельцу
+файла с правами `0600` или через менеджер секретов:
 
 ```bash
-cp -R yandex_messenger ~/.hermes/plugins/
-hermes plugins enable yandex_messenger
-hermes gateway restart
+./install.sh --token-stdin < "$HOME/.config/telemost/bot-token"
 ```
 
-## Настройки (`~/.hermes/.env`)
+В stdin должна быть ровно одна непустая строка токена, без кавычек и пробелов,
+с необязательным завершающим LF. Не передавайте секрет аргументом команды,
+не помещайте его в историю оболочки, репозиторий или логи CI. Для уже
+настроенного или отдельно управляемого `.env` используйте `./install.sh --no-token`:
+этот режим устанавливает и включает плагин, не меняя `.env`.
 
-Обязательно:
+При записи токена установщик атомарно заменяет `.env` файлом с правами `0600`,
+сохраняя другие настройки; символические ссылки вместо `.env` не поддерживаются.
+При повторной установке прежний каталог сохраняется как
+`$HERMES_HOME/yandex_messenger.bak-*`, вне `plugins/`, чтобы Hermes не обнаружил
+его вместо новой версии. Старые каталоги `plugins/yandex_messenger.bak-*`
+установщик переносит туда же, не перезаписывая уже существующие копии.
+Не запускайте установщики параллельно и не редактируйте `.env` во время установки.
+Если включение плагина не удалось, команда вернёт ошибку; файлы и токен не
+откатываются. Устраните ошибку Hermes и повторите установку.
 
-```
-YANDEX_MESSENGER_TOKEN=<токен бота>
-```
+## Настройки (`$HERMES_HOME/.env`)
 
 Нужно для доступа и cron:
 
 ```
-YANDEX_MESSENGER_ALLOWED_USERS=<uuid>,<login@домен>   # иначе пускать некого
+YANDEX_MESSENGER_ALLOWED_USERS=<user-guid-1>,<user-guid-2>  # GUID пользователей
 YANDEX_MESSENGER_HOME_CHANNEL=0/0/<uuid>              # чат для доставки cron-задач
 ```
 
 Опционально:
 
 ```
-YANDEX_MESSENGER_ALLOW_ALL_USERS=true        # отладка, отключает allowlist
+YANDEX_MESSENGER_ALLOW_ALL_USERS=false       # для обычной работы оставьте allowlist включённым
 YANDEX_MESSENGER_API_URL=https://botapi.messenger.yandex.net/bot/v1
 YANDEX_MESSENGER_POLL_INTERVAL=2              # только при LONG_POLL=false
 YANDEX_MESSENGER_LONG_POLL=true               # timeout=25, сервер сам ждёт
@@ -71,29 +83,48 @@ YANDEX_MESSENGER_AUTH_SERVICE_TOKEN=
 Три последние строки нужны только при подключении внешнего портала (реестр ботов и auth-service).
 В чужом инстансе их не заполнять: адаптер пойдёт по env-токену и allowlist.
 
-Где взять UUID для allowlist: `curl -s -G -H "Authorization: OAuth $TOKEN"
---data-urlencode "login=user@company.ru"
-https://botapi.messenger.yandex.net/bot/v1/users/getUserLink`.
+В списке разрешённых пользователей указывайте только GUID (UUID) через запятую,
+не логины и не адреса почты. Для поиска GUID по логину используйте метод Bot API
+`GET /bot/v1/users/getUserLink`.
+Не передавайте заголовок с токеном аргументом команды.
 
 ## Проверка
 
-```bash
-hermes plugins validate ~/.hermes/plugins/yandex_messenger
-hermes gateway status            # строка Yandex Messenger, state active
-# токен жив и webhook не мешает:
-curl -s -H "Authorization: OAuth $TOKEN" https://botapi.messenger.yandex.net/bot/v1/self/get
-```
-
-Тесты плагина (без сети, httpx подменён заглушкой):
+Для корневого `HERMES_HOME` используйте команды ниже. Если `HERMES_HOME`
+указывает на именованный профиль, уберите `--profile default`.
 
 ```bash
-cd ~/.hermes/hermes-agent
-PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
-    ~/.hermes/plugins/yandex_messenger/tests -q -o addopts=
+hermes --profile default plugins validate "${HERMES_HOME:-$HOME/.hermes}/plugins/yandex_messenger"
+hermes --profile default gateway restart
+hermes --profile default gateway status
 ```
 
-Ожидаемо: 23 passed. В боевом `.env` этого инстанса быть не должно
-`BOT_SLUG`/`AUTH_URL` — иначе тесты пойдут в настоящий реестр (питфол из скилла).
+Установщик сам не перезапускает шлюз. Если шлюз не настроен как сервис,
+используйте подкоманду `gateway run` для того же профиля. Напишите боту с
+разрешённой учётной записи.
+
+## Тесты
+
+Из корня репозитория, без Hermes или токена:
+
+```bash
+bash -n install.sh
+python3 -B tests/test_installer.py -v
+```
+
+Для тестов адаптера установите `pytest` и `pytest-asyncio` в окружении Hermes
+и укажите путь к его исходникам. Тесты подменяют HTTP-клиент. Запускайте их с
+временным профилем, без переменных рабочего окружения:
+
+```bash
+hermes_src="$HOME/.hermes/hermes-agent"
+profile="$(mktemp -d)"
+env -i PATH="$PATH" HOME="$profile" HERMES_HOME="$profile" PYTHONPATH="$hermes_src" \
+    PYTHONDONTWRITEBYTECODE=1 "$hermes_src/venv/bin/python" -m pytest \
+    -p no:cacheprovider -o asyncio_default_fixture_loop_scope=function yandex_messenger/tests -q
+```
+
+Подготовку окружения CI см. в [ci.yml](.github/workflows/ci.yml).
 
 ## Грабли, из-за которых код именно такой
 
@@ -117,8 +148,10 @@ PYTHONPATH=$HOME/.hermes/hermes-agent venv/bin/python -m pytest \
 
 ## История версий
 
+- **0.5.0** — безопасность кнопок и групповых подтверждений, потоковые лимиты вложений,
+  исправление отзыва доступа через реестр, безопасный установщик и CI.
 - **0.4.4** — README приведён в соответствие с описанием репозитория: реакции, флаги, альбомы,
-  пересланные вложения, полный список env; поправлены устаревшие цифры (5900 символов, 63 теста).
+  пересланные вложения и настройки окружения.
 - **0.4.3** — платформа переименована: Мессенджер объединён с Телемостом (21.09.2026),
   в подписях и документации — «Телемост (ранее Яндекс Мессенджер)»; хост Bot API и
   идентификаторы плагина не менялись.

@@ -9,6 +9,7 @@
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import importlib.util
 import json
 import sys
@@ -64,6 +65,9 @@ class FakeResponse:
     def json(self):
         return self._payload
 
+    async def aiter_bytes(self):
+        yield self.content
+
 
 class FakeClient:
     """Заглушка httpx.AsyncClient: пишет вызовы, отдаёт заранее заданные ответы."""
@@ -88,6 +92,10 @@ class FakeClient:
             "headers": headers or {},
         })
 
+    @asynccontextmanager
+    async def stream(self, method, url, json=None, headers=None):
+        yield self._next({"url": url, "json": json, "headers": headers or {}, "method": method})
+
     async def aclose(self):
         return None
 
@@ -111,6 +119,9 @@ def make_adapter(tmp_home, token="At-test", extra=None):
     # заранее заготовленные ответы. Отдельный тест сбрасывает это поле.
     adapter._chat_list_at = time.monotonic()
     adapter._client = FakeClient()
+    # The real gateway supplies the authorization callback; explicit denial
+    # tests override it. A standalone fake has no callback otherwise.
+    adapter._is_sender_authorized = lambda *args, **kwargs: True
     return adapter
 
 
@@ -319,7 +330,7 @@ async def test_send_returns_error_on_api_rejection(tmp_path):
     result = await adapter.send("0/0/chat", "привет")
 
     assert result.success is False
-    assert "not a member" in (result.error or "")
+    assert "Bot API error" in (result.error or "")
 
 
 @pytest.mark.asyncio
@@ -470,7 +481,7 @@ async def test_portal_inactive_user_is_denied(tmp_path):
     adapter.send = fake_send
     await adapter._handle_update(_msg())
 
-    assert denied and "заблокирована" in denied[0]
+    assert denied and "Доступ к агенту не выдан" in denied[0]
 
 
 @pytest.mark.asyncio
@@ -494,7 +505,7 @@ async def test_portal_unavailable_fails_closed(tmp_path):
     adapter.send = fake_send
     await adapter._handle_update(_msg())
 
-    assert denied and "временно недоступна" in denied[0]
+    assert denied and "проверка недоступна" in denied[0]
 
 
 @pytest.mark.asyncio
@@ -765,7 +776,252 @@ async def test_audio_attachment_becomes_voice(tmp_path, monkeypatch):
     assert captured[0].media_types == ["audio/ogg"]
 
 
+# ── публичный релиз: отказ на кнопках и защита исходящих URL ───────────────
+
+def test_api_success_requires_http_2xx_and_object():
+    with pytest.raises(ym.YandexApiError):
+        ym.YandexMessengerAdapter._decode(FakeResponse({"ok": True}, status=500), "/messages/sendText/")
+    with pytest.raises(ym.YandexApiError):
+        ym.YandexMessengerAdapter._decode(FakeResponse([{"ok": True}]), "/messages/sendText/")
+
+
+def test_api_error_does_not_include_upstream_secret():
+    with pytest.raises(ym.YandexApiError) as caught:
+        ym.YandexMessengerAdapter._decode(FakeResponse({"ok": False, "description": "token SECRET-123"}, status=403), "/x")
+    assert "SECRET-123" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_inbound_media_stops_stream_above_limit(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    monkeypatch.setattr(ym, "MAX_ATTACHMENT_BYTES", 10)
+    adapter._client = FakeClient([FakeResponse(content=b"x" * 11, headers={"content-type": "image/png"})])
+    with pytest.raises(ym.YandexApiError):
+        await adapter._fetch_file_bytes("file/test")
+
+
+@pytest.mark.asyncio
+async def test_inbound_media_caps_attachment_count(tmp_path):
+    adapter = make_adapter(tmp_path)
+    async def fake_download(item):
+        return {"path": item["file_id"], "media_type": "image/png", "kind": "image", "note": ""}
+    adapter._download_attachment = fake_download
+    paths, _, notes, _ = await adapter._collect_attachments([
+        {"file_id": str(i)} for i in range(100)
+    ])
+    assert len(paths) <= 10
+    assert any("не обработаны" in note for note in notes)
+
+
+@pytest.mark.asyncio
+async def test_standalone_sender_uses_token_without_adapter_init(monkeypatch):
+    client = FakeClient([FakeResponse({"ok": True, "message_id": 42})])
+    monkeypatch.setattr(ym.httpx, "AsyncClient", lambda **kwargs: client)
+    result = await ym._standalone_send(
+        SimpleNamespace(extra={"token": "test-token"}), "chat-1", "hello"
+    )
+    assert result == {"success": True, "message_id": "42"}
+    assert client.calls and client.calls[0]["headers"]["Authorization"] == "OAuth test-token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 404, 409])
+async def test_registry_explicit_denial_revokes_cached_token(tmp_path, status):
+    adapter = make_adapter(tmp_path)
+    adapter.bot_slug = "bot"
+    adapter.auth_url = "https://portal.example"
+    adapter.token = "old-token"
+    adapter._client = FakeClient([FakeResponse({"detail": "not available"}, status=status)])
+    assert await adapter._load_runtime() is False
+    assert adapter.token == "" and adapter._registry_disabled is True
+
+
+@pytest.mark.asyncio
+async def test_disabled_registry_cannot_fall_back_to_env_token(tmp_path):
+    adapter = make_adapter(tmp_path, token="old-env-token")
+    adapter.bot_slug = "bot"
+    adapter.auth_url = "https://portal.example"
+    adapter._client = FakeClient([FakeResponse({"detail": "inactive"}, status=409)])
+    assert await adapter._load_runtime() is False
+    assert adapter.token == ""
+    assert adapter._registry_disabled is True
+
+
+@pytest.mark.asyncio
+async def test_portal_explicit_denial_overrides_emergency_allowlist(tmp_path):
+    adapter = make_adapter(tmp_path, extra={"auth_url": "http://portal.test"})
+    adapter.env_allow = {"uuid-1"}
+    adapter._client = FakeClient([FakeResponse({"is_active": False})])
+    assert not await adapter._sender_allowed({"id": "uuid-1"}, "dm", "chat-1")
+
+
+@pytest.mark.asyncio
+async def test_portal_missing_active_is_not_authorized(tmp_path):
+    adapter = make_adapter(tmp_path, extra={"auth_url": "http://portal.test"})
+    adapter._client = FakeClient([FakeResponse({"id": 1})])
+    assert not await adapter._sender_allowed({"id": "uuid-1"}, "dm", "chat-1")
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_sender_cannot_trigger_palette_or_download(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter.command_palette = True
+    adapter.env_allow = set()
+    adapter._is_sender_authorized = lambda *a, **kw: False
+    await adapter._handle_update({
+        "update_id": 101, "message_id": 33,
+        "chat": {"id": "chat-1", "type": "private"},
+        "from": {"id": "stranger"}, "text": "/commands",
+    })
+    assert not any(c["url"].endswith("/messages/sendText/") for c in adapter._client.calls)
+
+
+@pytest.mark.asyncio
+async def test_callback_without_issued_action_is_rejected(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter.env_allow = {"uuid-1"}
+    seen = []
+    import tools.approval as approval_mod
+    monkeypatch.setattr(approval_mod, "resolve_gateway_approval", lambda *a, **kw: seen.append(a))
+    await adapter._handle_bot_request({
+        "bot_request": {"server_action": {"name": "approval", "payload": {
+            "session_key": "sk", "choice": "once", "request_id": "req-1"}}},
+        "chat": {"id": "chat-1", "type": "private"}, "from": {"id": "uuid-1"},
+    })
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_button_action_is_bound_to_dm_and_single_use(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter.env_allow = {"uuid-1", "uuid-2"}
+    adapter._chat_meta["chat-1"] = {"type": "dm"}
+    adapter._approval_dm_peers["chat-1"] = "uuid-1"
+    seen = []
+    import tools.approval as approval_mod
+    monkeypatch.setattr(approval_mod, "resolve_gateway_approval", lambda *a, **kw: seen.append(a) or 1)
+    token = adapter._issue_button_action("chat-1", "approval", {
+        "session_key": "sk", "request_id": "req-1", "choice": "once", "requester_id": "uuid-1",
+    })
+    def update(chat_id, chat_type="private", sender="uuid-1"):
+        return {"bot_request": {"server_action": {"name": "approval", "payload": token}},
+                "chat": {"id": chat_id, "type": chat_type}, "from": {"id": sender}}
+    await adapter._handle_bot_request(update("other-chat"))
+    await adapter._handle_bot_request(update("chat-1", "group"))
+    await adapter._handle_bot_request(update("chat-1", sender="uuid-2"))
+    assert seen == []
+    await adapter._handle_bot_request(update("chat-1"))
+    await adapter._handle_bot_request(update("chat-1"))
+    assert seen == [("sk", "once")]
+
+
+@pytest.mark.asyncio
+async def test_gallery_rejects_private_network_url_before_get(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    with pytest.raises(Exception):
+        await adapter._load_image("http://127.0.0.1/private.jpg")
+    assert adapter._client.calls == []
+
+
 # ── кнопки: отправка, подтверждения, clarify, нажатия ───────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_type", ["group", "channel", "unknown"])
+async def test_exec_approval_refuses_unverified_destination(tmp_path, chat_type):
+    adapter = make_adapter(tmp_path)
+    if chat_type != "unknown":
+        adapter._chat_meta["shared-chat"] = {"type": chat_type}
+
+    result = await adapter.send_exec_approval(
+        "shared-chat", "dangerous command (test only)", "shared-session", request_id="req-1",
+    )
+
+    assert not result.success
+    assert result.raw_response == {"code": "egress_declined"}
+    assert not adapter._button_actions
+    assert not adapter._client.calls
+
+
+@pytest.mark.asyncio
+async def test_group_member_cannot_dispatch_approval_commands(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter.env_allow = {"requester", "other-member"}
+    events = []
+
+    async def handle(event):
+        events.append((event.source.user_id, event.text))
+
+    adapter.handle_message = handle
+    chat = {"id": "shared-chat", "type": "group"}
+    await adapter._handle_update({
+        "chat": chat, "from": {"id": "requester"}, "message_id": 1,
+        "text": "Request that would require approval",
+    })
+    for message_id, command in enumerate(("/APPROVE@bot all always", "/deny all"), start=2):
+        await adapter._handle_update({
+            "chat": chat, "from": {"id": "other-member"}, "message_id": message_id,
+            "text": command,
+        })
+    assert events == [("requester", "Request that would require approval")]
+
+
+@pytest.mark.asyncio
+async def test_group_exec_approval_clears_gateway_wait_without_text_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
+    from gateway.run_turn_runner import TurnRunner
+    from tools import approval_context
+    from tools.approval import has_blocking_approval
+    from tools.approval_gateway_wait import _await_gateway_decision
+
+    monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 1)
+    adapter = make_adapter(tmp_path)
+    adapter._chat_meta["shared-chat"] = {"type": "group"}
+    loop = asyncio.get_running_loop()
+    runner = object.__new__(TurnRunner)
+    session_key = "ym-test:group:shared-chat"
+    monkeypatch.setattr(runner, "_ctx", SimpleNamespace(
+        _status_adapter=adapter, _status_chat_id="shared-chat", _status_thread_metadata=None,
+        session_key=session_key,
+    ), raising=False)
+    monkeypatch.setattr(runner, "_close_native_stream_boundary", lambda *_: None)
+    monkeypatch.setattr(runner, "_schedule", lambda coro, _: asyncio.run_coroutine_threadsafe(coro, loop))
+
+    pending_at_notify = []
+    fallback_attempts = []
+
+    async def record_fallback(*args, **kwargs):
+        fallback_attempts.append((args, kwargs))
+
+    monkeypatch.setattr(adapter, "send", record_fallback)
+
+    def notify(data):
+        pending_at_notify.append(has_blocking_approval(session_key))
+        runner._render_approval_sync(data)
+
+    result = await asyncio.wait_for(asyncio.to_thread(
+        _await_gateway_decision, session_key, notify,
+        {"command": "dangerous command (test only)", "pattern_key": "ym-test"},
+    ), timeout=5)
+
+    assert pending_at_notify == [True]
+    assert fallback_attempts == []
+    assert result.get("notify_failed") is True
+    assert not result["resolved"]
+    assert not has_blocking_approval(session_key)
+    assert not adapter._button_actions
+    assert not adapter._client.calls
+
+
+@pytest.mark.asyncio
+async def test_marked_approval_fallback_is_not_sent_to_group(tmp_path):
+    adapter = make_adapter(tmp_path)
+    adapter._chat_meta["shared-chat"] = {"type": "group"}
+    result = await adapter.send("shared-chat", "Approval prompt", metadata={"is_approval_prompt": True})
+    assert not result.success
+    assert not adapter._client.calls
+    assert (await adapter.send("shared-chat", "Normal response")).success
 
 
 @pytest.mark.asyncio
@@ -784,7 +1040,15 @@ async def test_send_buttons_puts_keyboard_on_last_chunk(tmp_path):
 @pytest.mark.asyncio
 async def test_approval_prompt_renders_server_action_buttons(tmp_path):
     adapter = make_adapter(tmp_path)
-    adapter._client = FakeClient()
+
+    async def handle(_):
+        pass
+
+    adapter.handle_message = handle
+    await adapter._handle_update({
+        "chat": {"id": "chat-1", "type": "private"}, "from": {"id": "uuid-1"},
+        "message_id": 1, "text": "Request that would require approval",
+    })
     prompt = SimpleNamespace(
         chat_id="chat-1",
         session_key="agent:main:yandex:dm",
@@ -803,8 +1067,10 @@ async def test_approval_prompt_renders_server_action_buttons(tmp_path):
     directive = buttons[1]["directives"][0]
     assert directive["type"] == "server_action"
     assert directive["name"] == "approval"
-    assert directive["payload"] == {
+    nonce = directive["payload"]["nonce"]
+    assert adapter._button_actions[nonce][3] == {
         "session_key": "agent:main:yandex:dm", "request_id": "req-1", "choice": "deny",
+        "requester_id": "uuid-1",
     }
 
 
@@ -818,13 +1084,20 @@ async def test_clarify_renders_choice_buttons_and_other(tmp_path):
     )
     buttons = adapter._client.calls[0]["json"]["suggest_buttons"]["buttons"]
     assert [b["title"] for b in buttons] == ["Public", "Private", "Другое"]
-    assert buttons[0]["directives"][0]["payload"] == {"clarify_id": "cl-1", "response": "Public"}
+    nonce = buttons[0]["directives"][0]["payload"]["nonce"]
+    assert adapter._button_actions[nonce][3] == {"clarify_id": "cl-1", "response": "Public"}
     assert buttons[-1]["directives"][0]["name"] == "clarify_other"
 
 
 @pytest.mark.asyncio
 async def test_bot_request_resolves_approval(tmp_path, monkeypatch):
     adapter = make_adapter(tmp_path)
+    adapter.env_allow = {"uuid-1"}
+    adapter._chat_meta["chat-1"] = {"type": "dm"}
+    adapter._approval_dm_peers["chat-1"] = "uuid-1"
+    nonce = adapter._issue_button_action("chat-1", "approval", {
+        "session_key": "sk", "request_id": "req-9", "choice": "once", "requester_id": "uuid-1",
+    })["nonce"]
     seen = []
 
     import tools.approval as approval_mod
@@ -838,7 +1111,7 @@ async def test_bot_request_resolves_approval(tmp_path, monkeypatch):
         "bot_request": {
             "server_action": {
                 "name": "approval",
-                "payload": {"session_key": "sk", "request_id": "req-9", "choice": "once"},
+                "payload": {"nonce": nonce},
             },
         },
         "chat": {"id": "chat-1", "type": "private"},
@@ -850,6 +1123,10 @@ async def test_bot_request_resolves_approval(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_bot_request_resolves_clarify(tmp_path, monkeypatch):
     adapter = make_adapter(tmp_path)
+    adapter.env_allow = {"uuid-1"}
+    nonce = adapter._issue_button_action("chat-1", "clarify", {
+        "clarify_id": "cl-7", "response": "Public",
+    })["nonce"]
     seen = []
 
     import tools.clarify_gateway as clarify_mod
@@ -861,7 +1138,7 @@ async def test_bot_request_resolves_clarify(tmp_path, monkeypatch):
     await adapter._handle_update({
         "update_id": 32,
         "bot_request": {
-            "server_action": {"name": "clarify", "payload": {"clarify_id": "cl-7", "response": "Public"}},
+            "server_action": {"name": "clarify", "payload": {"nonce": nonce}},
         },
         "chat": {"id": "chat-1", "type": "private"},
         "from": {"id": "uuid-1"},
