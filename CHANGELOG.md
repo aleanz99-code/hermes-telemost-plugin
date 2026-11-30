@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 — 2026-11-30
+
+- Fix first access-denial notification and chat-title lookup on hosts whose monotonic uptime is below one hour / ten minutes. A zero timestamp is now treated as an unset sentinel, not a previous event.
+- Add low-uptime regression tests for both paths (GitHub Actions runner initially failed four tests).
+
 ## 0.5.0 — 2026-11-30
 
 - Bind approval/clarification buttons to one-time server-issued actions; decline group exec approvals without text fallback and reject shared-chat typed approval commands.

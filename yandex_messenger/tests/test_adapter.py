@@ -437,6 +437,29 @@ async def test_portal_user_allows_authorized_and_marks_source(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_first_denial_is_sent_on_fresh_host(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    sent = []
+    async def send(chat_id, text):
+        sent.append((chat_id, text))
+    adapter.send = send
+    monkeypatch.setattr(ym.asyncio, "get_running_loop", lambda: SimpleNamespace(time=lambda: 100.0))
+    await adapter._notify_denied("chat-1", "Denied")
+    await adapter._notify_denied("chat-1", "Denied")
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_first_chat_lookup_on_fresh_host(tmp_path, monkeypatch):
+    adapter = make_adapter(tmp_path)
+    adapter._chat_list_at = 0.0
+    adapter._client = FakeClient([{"ok": True, "data": [{"id": "chat-1", "type": "group", "title": "Group"}]}])
+    monkeypatch.setattr(ym.time, "monotonic", lambda: 100.0)
+    await adapter._ensure_chat_title("chat-1", "group")
+    assert adapter._chat_meta["chat-1"]["name"] == "Group"
+
+
+@pytest.mark.asyncio
 async def test_portal_unknown_user_is_denied_with_one_message(tmp_path):
     adapter = make_portal_adapter(tmp_path, [])   # по умолчанию FakeClient отдаёт 200 ok
     denied = []

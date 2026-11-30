@@ -741,8 +741,8 @@ class YandexMessengerAdapter(BasePlatformAdapter):
     async def _notify_denied(self, chat_id: str, text: str) -> None:
         """Один отказ в час на чат: иначе бот спамит человеку, которого не пустил."""
         now = asyncio.get_running_loop().time()
-        last = self._deny_sent.get(chat_id, 0.0)
-        if now - last < 3600.0:
+        last = self._deny_sent.get(chat_id)
+        if last is not None and now - last < 3600.0:
             return
         self._deny_sent[chat_id] = now
         try:
@@ -1120,7 +1120,7 @@ class YandexMessengerAdapter(BasePlatformAdapter):
         known = self._chat_meta.get(chat_id) or {}
         if known.get("name") and known["name"] != chat_id:
             return
-        if time.monotonic() - self._chat_list_at < CHAT_LIST_TTL:
+        if self._chat_list_at and time.monotonic() - self._chat_list_at < CHAT_LIST_TTL:
             self._chat_meta.setdefault(chat_id, {"type": chat_type, "name": chat_id})
             return
         self._chat_list_at = time.monotonic()
