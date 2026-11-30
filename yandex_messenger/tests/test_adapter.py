@@ -947,6 +947,68 @@ async def test_gallery_rejects_private_network_url_before_get(tmp_path):
     assert adapter._client.calls == []
 
 
+@pytest.mark.asyncio
+async def test_image_url_branch_refuses_unsafe_url_before_loading(tmp_path, monkeypatch):
+    """URL-ветка отправки картинки: настоящий ``tools.url_safety``, полностью офлайн.
+
+    Проверка безопасности — настоящая (модуль не подменяется): на v0.22.6 это
+    ``tools/url_safety.py``, на main тот же импорт ведёт через сгенерированный
+    шим в ``utils.url_safety.py``. Подменён только загрузчик
+    (``gateway.platforms.base.cache_image_from_url``) — он обязан не вызваться:
+    отказ случается на проверке до похода в сеть.
+
+    Офлайн доказан заглушками сокета: DNS не-числового хоста и любое
+    соединение роняют тест. ``HERMES_ALLOW_PRIVATE_URLS=false`` и сброс кеша
+    тумблера — чтобы конфиг разработчика с разрешёнными приватными URL не
+    сделал регрессию ложно-зелёной.
+    """
+    import ipaddress
+    import socket
+
+    import tools.url_safety as url_safety
+    from gateway.platforms import base as gateway_base
+
+    monkeypatch.setenv("HERMES_ALLOW_PRIVATE_URLS", "false")
+    monkeypatch.setattr(url_safety, "_allow_private_resolved", True, raising=False)
+    monkeypatch.setattr(url_safety, "_cached_allow_private", False, raising=False)
+
+    loaded = []
+
+    async def loader_spy(*args, **kwargs):  # pragma: no cover — вызов = провал
+        loaded.append((args, kwargs))
+        raise AssertionError("загрузчик URL вызван до проверки безопасности")
+
+    monkeypatch.setattr(gateway_base, "cache_image_from_url", loader_spy)
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def offline_getaddrinfo(host, *args, **kwargs):
+        try:
+            ipaddress.ip_address(str(host).strip("[]"))
+        except ValueError:
+            raise AssertionError(f"DNS-запрос к {host!r}: тест обязан быть офлайн")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    def offline_connect(*args, **kwargs):
+        raise AssertionError("сетевое соединение в офлайн-тесте")
+
+    monkeypatch.setattr(socket, "getaddrinfo", offline_getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", offline_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", offline_connect)
+
+    adapter = make_adapter(tmp_path)
+    adapter._client = FakeClient()
+    url = "http://127.0.0.1/internal.jpg"
+
+    result = await adapter.send_multiple_images("chat-1", [(url, "alt")])
+
+    assert result.success is False
+    # Причина отказа — именно проверка безопасности, а не «файл не найден».
+    assert result.error == f"{url}: небезопасный URL картинки"
+    assert loaded == []
+    assert adapter._client.calls == []
+
+
 # ── кнопки: отправка, подтверждения, clarify, нажатия ───────────────────────
 
 

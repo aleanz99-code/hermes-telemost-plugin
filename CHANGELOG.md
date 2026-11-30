@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add an offline regression test for the image URL branch: it drives the real send path with the real
+  `tools.url_safety` validator (no module substitution), asserts the loader is never called, that the
+  refusal reason is the safety check, and blocks DNS/TCP so the test cannot reach the network.
+- CI adapter job is a matrix now: the pinned v0.22.6 commit stays and current `main` is added, with the
+  whole adapter suite running on both (`tools.url_safety` is a generated shim to `utils.url_safety` on
+  `main`).
+
 ## 0.5.1 — 2026-11-30
 
 - Fix first access-denial notification and chat-title lookup on hosts whose monotonic uptime is below one hour / ten minutes. A zero timestamp is now treated as an unset sentinel, not a previous event.
