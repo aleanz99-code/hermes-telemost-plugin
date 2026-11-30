@@ -18,8 +18,8 @@
 ## Установка
 
 ```bash
-git clone https://github.com/aleanz99-code/hermes-yandex-messenger-.git hermes-yandex-messenger
-cd hermes-yandex-messenger
+git clone https://github.com/aleanz99-code/hermes-telemost-plugin.git hermes-telemost-plugin
+cd hermes-telemost-plugin
 ./install.sh
 ```
 
